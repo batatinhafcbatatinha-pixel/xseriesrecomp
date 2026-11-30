@@ -252,6 +252,17 @@ Diagnostics of the translator, offline tools and tests: `VICTORY_ONLY`, `XSR_HAS
 The launcher's settings become `XSR_VICTORY_ARGS` (`tools/xsport/xsport.py` `settings_env`); a port's `env.txt`
 passes any `VICTORY_*` switch of this file.
 
+Settings that need the player's own files (launcher.json `requires_files`; the launcher finds the folder and writes
+it to the ini as `dlss_dir`, `framegen_dir`, `dlss5_dir`; `settings_env` checks the files again and leaves a setting
+out with a log line when they are missing):
+
+| Setting (ini key) | Variables |
+|---|---|
+| `upscaler` 1 (FSR) | `VICTORY_FSR_PATH=1` |
+| `upscaler` 2 (DLSS), `dlss_mode`, `dlss_preset` | `VICTORY_DLSS=1`, `VICTORY_STREAMLINE_DIR=<dlss_dir>`, `VICTORY_DLSS_MODE` and `VICTORY_DLSS_PRESET` when not quality / default |
+| `framegen` 1, `framegen_x` | `VICTORY_FRAMEGEN=1`, `VICTORY_FRAMEGEN_X=2..6`, `VICTORY_THIN=1`, `VICTORY_STREAMLINE_DIR=<framegen_dir>`; `VICTORY_MFG_UNLOCKER_DLL` when `MFGUnlocker.dll` or `version.dll` is in that folder |
+| `dlss5` 1 | no variable: ReShade (as `dxgi.dll`), the add-ons and shaders from `dlss5_dir` are copied beside `victory.exe` (`stage_dlss5`, listed in `dlss5-files.txt` there) and removed when off |
+
 <!-- xseriesrecomp: indirect compute experiments. -->
 ### Indirect compute counts and guard
 

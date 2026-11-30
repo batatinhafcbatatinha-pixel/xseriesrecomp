@@ -9,6 +9,10 @@
 pc-settings.ini (the launcher's settings page, see launcher.json), optional env.txt (NAME=VALUE lines, per game;
 the runtime's VICTORY_* switches go there, docs/RUNTIME-SWITCHES.md).
 
+Files the player provides (NVIDIA's Streamline and DLSS files, ReShade with DLSS5-Feeder) are found by the launcher
+(launcher.json "requires_files") and their folders written to the ini (dlss_dir, framegen_dir, dlss5_dir). Each is
+checked again here: a setting whose files are missing is left out with a line in the log.
+
 The runtime reads the dump in place; its cache and data folders are under build/run/victory.
 Linux and macOS (not tested): the game and the runtime are Windows programs, so they run in Wine (XSR_WINE names
 another one, for example a Proton's; the prefix is .local/wine unless WINEPREFIX is set).
@@ -26,6 +30,20 @@ WINDOWS = os.name == 'nt'
 TOOLS = REPO / '.local' / 'tools'
 # launcher.json "console": the console model the title sees.
 CONSOLE = {0: 'series-x', 1: 'series-s'}
+# launcher.json "upscaler": 0 the title's own path (nothing set), 1 the title's own FidelityFX (FSR) upscaler, 2 DLSS.
+UPSCALER = {0: 'game', 1: 'fsr', 2: 'dlss'}
+# "dlss_mode" and "dlss_preset": VICTORY_DLSS_MODE and VICTORY_DLSS_PRESET.
+DLSS_MODE = {0: 'dlaa', 1: 'quality', 2: 'balanced', 3: 'performance', 4: 'ultraperformance'}
+DLSS_PRESET = {0: 'default', 1: 'j', 2: 'k', 3: 'l', 4: 'm', 5: 'e', 6: 'f'}
+# "framegen_x": frames shown for each one rendered (the runtime takes 2 to 6, at most what the card reports).
+FRAMEGEN_X = (2, 3, 4, 5, 6)
+# The files each option needs, as launcher.json's requires_files lists them ("a|b": either name).
+DLSS_FILES = ['sl.interposer.dll', 'sl.common.dll', 'sl.dlss.dll', 'nvngx_dlss.dll']
+FRAMEGEN_FILES = ['sl.interposer.dll', 'sl.common.dll', 'sl.dlss_g.dll', 'nvngx_dlssg.dll']
+DLSS5_FILES = ['ReShade64.dll|dxgi.dll', 'dlss5-feed.addon64']
+# A frame generation mod beside the Streamline files, loaded by the runtime (VICTORY_MFG_UNLOCKER_DLL).
+MFG_NAMES = ['MFGUnlocker.dll', 'version.dll']
+DLSS5_MARKER = 'dlss5-files.txt'
 
 
 def log(text):
@@ -52,14 +70,126 @@ def number(values, key, default):
         return default
 
 
-def settings_env(port):
-    """The variables for the player's settings (launcher.json "groups")."""
+def has_files(folder, names):
+    """Every name (or one of "a|b") is a file in folder."""
+    if not folder:
+        return False
+    d = Path(folder)
+    return d.is_dir() and all(any((d / n.strip()).is_file() for n in entry.split('|')) for entry in names)
+
+
+def settings_env(port, notes=None):
+    """The variables for the player's settings (launcher.json "groups"). Why a setting was left out goes to notes."""
+    notes = [] if notes is None else notes
     v = read_settings(port)
     env = {}
     console = CONSOLE.get(number(v, 'console', 0))
     if console and console != 'series-x':
         env['XSR_VICTORY_ARGS'] = f'--console {console}'
+
+    upscaler = UPSCALER.get(number(v, 'upscaler', 0), 'game')
+    dlss_dir, fg_dir = v.get('dlss_dir', ''), v.get('framegen_dir', '')
+    dlss = upscaler == 'dlss' and has_files(dlss_dir, DLSS_FILES)
+    if upscaler == 'dlss' and not dlss:
+        notes.append('DLSS: the NVIDIA files were not found (select their folder in the launcher); '
+                     "the game's own upscaling is used.")
+    if dlss:
+        env['VICTORY_DLSS'] = '1'
+        env['VICTORY_STREAMLINE_DIR'] = str(Path(dlss_dir))
+        mode = DLSS_MODE.get(number(v, 'dlss_mode', 1), 'quality')
+        if mode != 'quality':
+            env['VICTORY_DLSS_MODE'] = mode
+        preset = DLSS_PRESET.get(number(v, 'dlss_preset', 0), 'default')
+        if preset != 'default':
+            env['VICTORY_DLSS_PRESET'] = preset
+    elif upscaler == 'fsr':
+        env['VICTORY_FSR_PATH'] = '1'
+
+    if number(v, 'framegen', 0) == 1:
+        if not has_files(fg_dir, FRAMEGEN_FILES):
+            notes.append('Frame generation: the NVIDIA files were not found (select their folder in the launcher); '
+                         'it stays off.')
+        elif dlss and not has_files(fg_dir, DLSS_FILES) and not has_files(dlss_dir, FRAMEGEN_FILES):
+            # The runtime loads one Streamline folder for both.
+            notes.append('Frame generation: the DLSS files and the frame generation files are in different folders; '
+                         'put them in one (a Streamline SDK bin/x64 has both). Frame generation stays off.')
+        else:
+            if not dlss or has_files(fg_dir, DLSS_FILES):
+                env['VICTORY_STREAMLINE_DIR'] = str(Path(fg_dir))
+            x = number(v, 'framegen_x', 2)
+            env['VICTORY_FRAMEGEN'] = '1'
+            env['VICTORY_FRAMEGEN_X'] = str(x if x in FRAMEGEN_X else 2)
+            env['VICTORY_THIN'] = '1'   # frame generation needs the line of submissions
+            here = Path(env['VICTORY_STREAMLINE_DIR'])
+            mod = next((here / n for n in MFG_NAMES if (here / n).is_file()), None)
+            if mod:
+                env['VICTORY_MFG_UNLOCKER_DLL'] = str(mod)
+
+    if number(v, 'dlss5', 0) == 1 and not has_files(v.get('dlss5_dir', ''), DLSS5_FILES):
+        notes.append('DLSS 5: ReShade and DLSS5-Feeder were not found (select their folder in the launcher); not used.')
     return env
+
+
+def dlss5_source(port):
+    """The folder with ReShade and DLSS5-Feeder while the DLSS 5 option is on and they are there, else None."""
+    v = read_settings(port)
+    folder = v.get('dlss5_dir', '')
+    return Path(folder) if number(v, 'dlss5', 0) == 1 and has_files(folder, DLSS5_FILES) else None
+
+
+def dlss5_files(source):
+    """What goes beside the runtime from the player's folder: relative source path -> relative target path. ReShade
+    becomes dxgi.dll (Windows loads it from the program's folder); the add-ons, NVIDIA's neural runtime, ReShade's
+    ini and its shaders keep their names."""
+    files = {}
+    reshade = 'ReShade64.dll' if (source / 'ReShade64.dll').is_file() else 'dxgi.dll'
+    files[reshade] = 'dxgi.dll'
+    for f in sorted(source.iterdir()):
+        name = f.name.lower()
+        if f.is_file() and (f.suffix.lower() == '.addon64' or name.startswith('nvngx_dlssnr') or name == 'reshade.ini'):
+            files[f.name] = f.name
+    if (source / 'reshade-shaders').is_dir():
+        for f in sorted((source / 'reshade-shaders').rglob('*')):
+            if f.is_file():
+                rel = f.relative_to(source).as_posix()
+                files[rel] = rel
+    elif (source / 'DLSS5_Feed.fx').is_file():
+        files['DLSS5_Feed.fx'] = 'reshade-shaders/Shaders/DLSS5_Feed.fx'
+    return files
+
+
+def stage_dlss5(folder, source):
+    """Places the DLSS 5 files beside the runtime (folder) from source, or with source None takes away what an
+    earlier start placed (listed in dlss5-files.txt there). Never over a file it did not place. True when placed."""
+    marker = folder / DLSS5_MARKER
+    try:
+        if marker.is_file():
+            for rel in marker.read_text(encoding='utf-8').splitlines():
+                target = folder / rel
+                if rel and target.is_file():
+                    target.unlink()
+            marker.unlink()
+        if source is None:
+            return False
+        placed = []
+        try:
+            for rel, to in dlss5_files(source).items():
+                target = folder / to
+                if target.exists():
+                    log(f'DLSS 5: {target} is already there and not ours; left as it is.')
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source / rel, target)
+                placed.append(to)
+        finally:
+            if placed:
+                marker.write_text('\n'.join(placed) + '\n', encoding='utf-8')
+        if placed:
+            log(f'DLSS 5: ReShade and DLSS5-Feeder placed beside the runtime from {source}.')
+        return bool(placed)
+    except OSError as e:
+        log(f'DLSS 5: the files could not be placed ({e}); not used.')
+        return False
 
 
 def cargo_env():
@@ -150,9 +280,17 @@ def play(port):
         raise SystemExit('Not prepared yet: install the game in the launcher first.')
     ensure_built()
     env = dict(os.environ)
-    env.update(settings_env(port))
+    notes = []
+    env.update(settings_env(port, notes))
+    for line in notes:
+        log(line)
+    dlss5 = stage_dlss5(runtime_exe().parent, dlss5_source(port))
     if not WINDOWS:
         wine_env(env)
+        if dlss5:
+            # ReShade is the dxgi.dll beside the runtime: Wine must load it before its own.
+            old = env.get('WINEDLLOVERRIDES')
+            env['WINEDLLOVERRIDES'] = 'dxgi=n,b' + (';' + old if old else '')
     extra = port / 'env.txt'
     if extra.is_file():
         for line in extra.read_text(encoding='utf-8', errors='replace').splitlines():
@@ -180,8 +318,11 @@ def main():
     if args.command == 'build':
         return build(port)
     if args.command == 'env':
-        for key, value in sorted(settings_env(port).items()):
+        notes = []
+        for key, value in sorted(settings_env(port, notes).items()):
             print(f'{key}={value}')
+        for line in notes:
+            print(line, file=sys.stderr)
         return 0
     return play(port)
 

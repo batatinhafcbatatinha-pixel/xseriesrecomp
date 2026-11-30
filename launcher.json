@@ -84,6 +84,327 @@
           ]
         }
       ]
+    },
+    {
+      "pt": "Ampliação",
+      "en": "Upscaling",
+      "items": [
+        {
+          "key": "upscaler",
+          "pt": "Ampliação",
+          "en": "Upscaler",
+          "default": 0,
+          "restart": true,
+          "help_pt": "Como a cena do jogo chega ao tamanho da tela. Padrão do jogo: o caminho do próprio jogo. FSR: o ampliador FidelityFX do próprio jogo, no modo Qualidade (o único que ele aceita). DLSS: o DLSS Super Resolution da NVIDIA (placa RTX), com o modo e o modelo abaixo; só aparece quando os arquivos da NVIDIA são encontrados.",
+          "help_en": "How the game's scene reaches the screen size. Game default: the game's own path. FSR: the game's own FidelityFX upscaler, in Quality mode (the only one it takes). DLSS: NVIDIA's DLSS Super Resolution (RTX card), with the mode and model below; shown only when NVIDIA's files are found.",
+          "choices": [
+            {
+              "v": 0,
+              "pt": "Padrão do jogo",
+              "en": "Game default"
+            },
+            {
+              "v": 1,
+              "pt": "FSR (Qualidade)",
+              "en": "FSR (Quality)"
+            },
+            {
+              "v": 2,
+              "pt": "DLSS Super Resolution",
+              "en": "DLSS Super Resolution",
+              "requires_files": {
+                "id": "dlss",
+                "key": "dlss_dir",
+                "pt": "Arquivos do DLSS da NVIDIA (Streamline)",
+                "en": "NVIDIA DLSS files (Streamline)",
+                "files": [
+                  "sl.interposer.dll",
+                  "sl.common.dll",
+                  "sl.dlss.dll",
+                  "nvngx_dlss.dll"
+                ],
+                "search": [
+                  "%LOCALAPPDATA%/victory/nvidia-sdk/Streamline/bin/x64",
+                  "{repo}/.local/tools/streamline",
+                  "{repo}/.local/tools/streamline/bin/x64",
+                  "%ProgramFiles%/NVIDIA*",
+                  "%ProgramFiles%/NVIDIA Corporation/*",
+                  "C:/dev/sdk/*/bin/x64",
+                  "~/Downloads",
+                  "~/Downloads/*/bin/x64",
+                  "~/Downloads/*/*/bin/x64",
+                  "{port}/game_files",
+                  "{port}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "key": "dlss_mode",
+          "pt": "Modo do DLSS",
+          "en": "DLSS mode",
+          "default": 1,
+          "restart": true,
+          "requires_files": {
+            "id": "dlss",
+            "key": "dlss_dir",
+            "pt": "Arquivos do DLSS da NVIDIA (Streamline)",
+            "en": "NVIDIA DLSS files (Streamline)",
+            "files": [
+              "sl.interposer.dll",
+              "sl.common.dll",
+              "sl.dlss.dll",
+              "nvngx_dlss.dll"
+            ],
+            "search": [
+              "%LOCALAPPDATA%/victory/nvidia-sdk/Streamline/bin/x64",
+              "{repo}/.local/tools/streamline",
+              "{repo}/.local/tools/streamline/bin/x64",
+              "%ProgramFiles%/NVIDIA*",
+              "%ProgramFiles%/NVIDIA Corporation/*",
+              "C:/dev/sdk/*/bin/x64",
+              "~/Downloads",
+              "~/Downloads/*/bin/x64",
+              "~/Downloads/*/*/bin/x64",
+              "{port}/game_files",
+              "{port}"
+            ]
+          },
+          "help_pt": "Com o DLSS escolhido acima: o tamanho da cena antes da ampliação. DLAA não reduz (mais nítido); Ultra Performance reduz mais (mais rápido).",
+          "help_en": "With DLSS chosen above: the size of the scene before upscaling. DLAA keeps it full (sharpest); Ultra Performance makes it smallest (fastest).",
+          "choices": [
+            {
+              "v": 0,
+              "pt": "DLAA",
+              "en": "DLAA"
+            },
+            {
+              "v": 1,
+              "pt": "Qualidade",
+              "en": "Quality"
+            },
+            {
+              "v": 2,
+              "pt": "Equilibrado",
+              "en": "Balanced"
+            },
+            {
+              "v": 3,
+              "pt": "Desempenho",
+              "en": "Performance"
+            },
+            {
+              "v": 4,
+              "pt": "Ultra Desempenho",
+              "en": "Ultra Performance"
+            }
+          ]
+        },
+        {
+          "key": "dlss_preset",
+          "pt": "Modelo do DLSS",
+          "en": "DLSS model",
+          "default": 0,
+          "restart": true,
+          "requires_files": {
+            "id": "dlss",
+            "key": "dlss_dir",
+            "pt": "Arquivos do DLSS da NVIDIA (Streamline)",
+            "en": "NVIDIA DLSS files (Streamline)",
+            "files": [
+              "sl.interposer.dll",
+              "sl.common.dll",
+              "sl.dlss.dll",
+              "nvngx_dlss.dll"
+            ],
+            "search": [
+              "%LOCALAPPDATA%/victory/nvidia-sdk/Streamline/bin/x64",
+              "{repo}/.local/tools/streamline",
+              "{repo}/.local/tools/streamline/bin/x64",
+              "%ProgramFiles%/NVIDIA*",
+              "%ProgramFiles%/NVIDIA Corporation/*",
+              "C:/dev/sdk/*/bin/x64",
+              "~/Downloads",
+              "~/Downloads/*/bin/x64",
+              "~/Downloads/*/*/bin/x64",
+              "{port}/game_files",
+              "{port}"
+            ]
+          },
+          "help_pt": "Com o DLSS escolhido acima: a rede usada. Padrão deixa a escolha para a NVIDIA; J e K são o modelo transformer do DLSS 4, L e M a segunda geração dele; E e F são os modelos CNN antigos.",
+          "help_en": "With DLSS chosen above: the network used. Default leaves the choice to NVIDIA; J and K are DLSS 4's transformer model, L and M its second generation; E and F are the older CNN models.",
+          "choices": [
+            {
+              "v": 0,
+              "pt": "Padrão",
+              "en": "Default"
+            },
+            {
+              "v": 1,
+              "pt": "Transformer, preset J",
+              "en": "Transformer, preset J"
+            },
+            {
+              "v": 2,
+              "pt": "Transformer, preset K",
+              "en": "Transformer, preset K"
+            },
+            {
+              "v": 3,
+              "pt": "Transformer 2ª geração, preset L",
+              "en": "Transformer 2nd gen, preset L"
+            },
+            {
+              "v": 4,
+              "pt": "Transformer 2ª geração, preset M",
+              "en": "Transformer 2nd gen, preset M"
+            },
+            {
+              "v": 5,
+              "pt": "CNN, preset E",
+              "en": "CNN, preset E"
+            },
+            {
+              "v": 6,
+              "pt": "CNN, preset F",
+              "en": "CNN, preset F"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pt": "Geração de quadros",
+      "en": "Frame generation",
+      "requires_files": {
+        "id": "framegen",
+        "key": "framegen_dir",
+        "pt": "Arquivos da geração de quadros da NVIDIA (Streamline)",
+        "en": "NVIDIA frame generation files (Streamline)",
+        "files": [
+          "sl.interposer.dll",
+          "sl.common.dll",
+          "sl.dlss_g.dll",
+          "nvngx_dlssg.dll"
+        ],
+        "search": [
+          "%LOCALAPPDATA%/victory/nvidia-sdk/Streamline/bin/x64",
+          "{repo}/.local/tools/streamline",
+          "{repo}/.local/tools/streamline/bin/x64",
+          "%ProgramFiles%/NVIDIA*",
+          "%ProgramFiles%/NVIDIA Corporation/*",
+          "C:/dev/sdk/*/bin/x64",
+          "~/Downloads",
+          "~/Downloads/*/bin/x64",
+          "~/Downloads/*/*/bin/x64",
+          "{port}/game_files",
+          "{port}"
+        ]
+      },
+      "items": [
+        {
+          "key": "framegen",
+          "pt": "Geração de quadros",
+          "en": "Frame generation",
+          "default": 0,
+          "restart": true,
+          "help_pt": "DLSS Frame Generation da NVIDIA: quadros feitos entre os que o jogo desenha (placa RTX 40 ou mais nova; nas RTX 20 e 30 só com um mod como o MFG Unlocker, usado quando está na mesma pasta como MFGUnlocker.dll ou version.dll).",
+          "help_en": "NVIDIA's DLSS Frame Generation: frames made between the ones the game draws (RTX 40 card or newer; on RTX 20 and 30 only with a mod such as MFG Unlocker, used when it is in the same folder as MFGUnlocker.dll or version.dll).",
+          "choices": [
+            {
+              "v": 0,
+              "pt": "Desligada",
+              "en": "Off"
+            },
+            {
+              "v": 1,
+              "pt": "Ligada",
+              "en": "On"
+            }
+          ]
+        },
+        {
+          "key": "framegen_x",
+          "pt": "Multiplicador",
+          "en": "Multiplier",
+          "default": 2,
+          "restart": true,
+          "help_pt": "Quadros mostrados para cada um desenhado. Acima de 2x precisa de uma placa com geração múltipla (RTX 50); a placa limita ao que ela faz.",
+          "help_en": "Frames shown for each one drawn. Above 2x needs a card with multi frame generation (RTX 50); the card caps it at what it does.",
+          "choices": [
+            {
+              "v": 2,
+              "pt": "2x",
+              "en": "2x"
+            },
+            {
+              "v": 3,
+              "pt": "3x",
+              "en": "3x"
+            },
+            {
+              "v": 4,
+              "pt": "4x",
+              "en": "4x"
+            },
+            {
+              "v": 5,
+              "pt": "5x",
+              "en": "5x"
+            },
+            {
+              "v": 6,
+              "pt": "6x",
+              "en": "6x"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pt": "DLSS 5 (ReShade + Feeder)",
+      "en": "DLSS 5 (ReShade + Feeder)",
+      "requires_files": {
+        "id": "dlss5",
+        "key": "dlss5_dir",
+        "pt": "ReShade e DLSS5-Feeder",
+        "en": "ReShade and DLSS5-Feeder",
+        "files": [
+          "ReShade64.dll|dxgi.dll",
+          "dlss5-feed.addon64"
+        ],
+        "search": [
+          "{repo}/.local/tools/dlss5",
+          "~/Downloads",
+          "~/Downloads/*",
+          "%ProgramFiles%/ReShade*",
+          "{port}"
+        ]
+      },
+      "items": [
+        {
+          "key": "dlss5",
+          "pt": "DLSS 5 (ReShade + Feeder)",
+          "en": "DLSS 5 (ReShade + Feeder)",
+          "default": 0,
+          "restart": true,
+          "help_pt": "Põe o ReShade (como dxgi.dll) e o DLSS5-Feeder da pasta encontrada ao lado do runtime enquanto está ligado, e tira de novo quando é desligado. O add-on neural e o runtime da NVIDIA para a sua placa vão na mesma pasta. Nada é baixado.",
+          "help_en": "Places ReShade (as dxgi.dll) and DLSS5-Feeder from the found folder beside the runtime while it is on, and takes them away again when it is off. The neural add-on and NVIDIA's runtime for your card go in the same folder. Nothing is downloaded.",
+          "choices": [
+            {
+              "v": 0,
+              "pt": "Desligado",
+              "en": "Off"
+            },
+            {
+              "v": 1,
+              "pt": "Ligado",
+              "en": "On"
+            }
+          ]
+        }
+      ]
     }
   ],
   "generic": {
