@@ -85,6 +85,7 @@ How to read the tables:
 | `VICTORY_FILL_WAIT` | on | `0`: fills of upload memory never wait for earlier flights (bytes from before are used). **ours** | `gpu/host.rs` `never` |
 | `VICTORY_COMMITTED_QUERY` | off | Ask the system whether memory is committed by a walk instead of by page. | `gpu/texture.rs` `by_query` |
 | `VICTORY_MAPPED_BY_PAGE` | off | Count mapped bytes by page without the walk. | `gpu/texture.rs` `mapped_bytes` |
+| `VICTORY_ADAPTIVE` | off | 1: title memory is classed by what it does (hot, cold, read-only after load, card-owned); quiet blocks are guarded once and left out of the write-watch askings, and each copy keeps a change counter per 64 KiB block so a refresh over unchanged blocks walks nothing (one test scene: memory checked per frame 3 GB -> 0.44 GB, CPU prep −15%). 2: also opens runs of view blocks written every frame together (no gain measured). Line "adaptive per frame" every 5 s. | `victory-gpu/src/adapt.rs`, `shadow.rs`, `watch.rs` |
 
 ## Copy-back of shader writes, flights, queues
 
