@@ -74,6 +74,19 @@ pub(crate) struct Shadow {
     /// copy's pages, so an unrelated one only makes the answer miss (and the
     /// old range check run); it never lets a stale yes through.
     stamp_global: FastStamp,
+    /// `VICTORY_ADAPTIVE`: per 64 KiB block of title memory the copy holds
+    /// (from its first), what the last proofs that the copy's bytes there
+    /// are current leaned on: 1 + the block's change counter
+    /// (`crate::watch::block_counter`) read before them, shifted up 16, and
+    /// a bit per 4 KiB part they held whole. 0: nothing proved. A range is
+    /// current while each of its blocks has its counter and its parts
+    /// ([`Self::quiet_check`]): any range, with no walk, and a walk takes
+    /// only the blocks that moved. Empty with the switch off.
+    quiet_blocks: Box<[AtomicU64]>,
+    /// Moved before entries of `quiet_blocks` are cleared (shader ranges
+    /// declared, copy-back done, landings, the card's merged changes), so
+    /// that a proof begun before puts nothing back ([`Self::quiet_store`]).
+    quiet_clears: AtomicU64,
     /// With [`relay`]: how many submissions not yet copied back declared
     /// each range of `pending` ([`Flights`]). Locked inside `pending`'s
     /// lock.
@@ -5173,6 +5186,59 @@ unsafe impl Send for Shadow {}
 // SAFETY: as above.
 unsafe impl Sync for Shadow {}
 
+
+thread_local! {
+    /// `VICTORY_ADAPTIVE`: why this thread's last stamp check missed, for
+    /// the walk that follows it ([`Shadow::note_walked`]); and its turn, for
+    /// timing every sixteenth.
+    static QUIET_MISS: std::cell::Cell<Option<crate::adapt::Miss>> = const { std::cell::Cell::new(None) };
+    static QUIET_TURN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// What a proof of a range leans on (`Shadow::quiet_snapshot`): the copy's
+/// clears so far, the first block, each block's change counter.
+struct QuietSnapshot {
+    clears: u64,
+    first: usize,
+    counters: Vec<u64>,
+}
+
+/// Kernel pages (4 KiB) of a 64 KiB block.
+const PART: usize = PAGE / 16;
+
+/// The 4 KiB parts of `block` that `[from, to)` touches, a bit each.
+fn parts_touched(block: usize, from: usize, to: usize) -> u16 {
+    let (lo, hi) = ((block * PAGE).max(from), ((block + 1) * PAGE).min(to));
+    if lo >= hi {
+        return 0;
+    }
+    let (a, b) = ((lo - block * PAGE) / PART, (hi - block * PAGE).div_ceil(PART));
+    (((1u32 << b) - (1u32 << a)) & 0xffff) as u16
+}
+
+/// The 4 KiB parts of `block` whose bytes in the copy (`[start, end)`) all
+/// lie in `[from, to)`: those the range holds whole, and those the copy has
+/// nothing of.
+fn parts_held(block: usize, from: usize, to: usize, start: usize, end: usize) -> u16 {
+    let mut parts = 0u16;
+    for k in 0..16 {
+        let (a, b) = ((block * PAGE + k * PART).max(start), (block * PAGE + (k + 1) * PART).min(end));
+        if a >= b || (from <= a && b <= to) {
+            parts |= 1 << k;
+        }
+    }
+    parts
+}
+
+/// A refresh walked `[from, to)` (it trusted the watch, the guards or the
+/// journal): the census's "checked", and `VICTORY_ADAPTIVE`'s count of it.
+/// What the blocks' counters answer (`Shadow::quiet_check`) is not walked
+/// and not counted here.
+fn census_checked(from: usize, to: usize) {
+    crate::access::census::count(crate::access::census::Looked::Checked, from, to - from, 0);
+    crate::adapt::checked(to - from);
+}
+
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
@@ -5291,6 +5357,14 @@ impl Shadow {
             stamp: Mutex::default(),
             stamp_fast: FastStamp::default(),
             stamp_global: FastStamp::default(),
+            quiet_blocks: if crate::adapt::on() {
+                let first = start as usize / PAGE;
+                let last = (start + len) as usize;
+                (first..last.div_ceil(PAGE)).map(|_| AtomicU64::new(0)).collect()
+            } else {
+                Box::default()
+            },
+            quiet_clears: AtomicU64::new(0),
             flights: Mutex::default(),
             before: Mutex::default(),
             merging: RwLock::default(),
@@ -5543,6 +5617,7 @@ impl Shadow {
         let range = (address, address + len);
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         self.changes.fetch_add(1, Ordering::SeqCst);
+        self.quiet_clear(range.0, range.1);
         // With the copy-back on its own thread: counted for this submission
         // (once), whether or not an earlier one still holds the range.
         if relay() {
@@ -5873,6 +5948,9 @@ impl Shadow {
         }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         self.changes.fetch_add(1, Ordering::SeqCst);
+        for &(a, e) in ranges {
+            self.quiet_clear(a, e);
+        }
         if relay() {
             let free = self.flights.lock().unwrap_or_else(|e| e.into_inner()).done(ranges);
             pending.retain(|r| free.binary_search(r).is_err());
@@ -6133,6 +6211,7 @@ impl Shadow {
             {
                 let mut copied = waited(&self.copied);
                 self.changes.fetch_add(1, Ordering::SeqCst);
+                self.quiet_clear(a, e);
                 for page in taken {
                     if let Some(at) = copied.get_mut(page - base) {
                         *at = now;
@@ -6226,6 +6305,13 @@ impl Shadow {
         if self.whole_first.load(Ordering::Relaxed) && self.whole_first.swap(false, Ordering::Relaxed) {
             (from, to) = (start, end);
         }
+        // `VICTORY_ADAPTIVE`: whole 4 KiB parts (the write watch's unit), so
+        // that what an update proves is held by the blocks' counters for
+        // any range of those parts (`quiet_blocks`); shader ranges are still
+        // left out below.
+        if !self.quiet_blocks.is_empty() {
+            (from, to) = ((from / PART * PART).max(start), (to.div_ceil(PART) * PART).min(end));
+        }
         // `VICTORY_LAND_LAZY=3`: bytes newer in a card side are not read
         // from title memory (they come card to card, or are this copy's own).
         if let Some(parts) = crate::host::lazy_land::alias_split(self, from, to) {
@@ -6283,7 +6369,11 @@ impl Shadow {
         DECIDE[k][0].fetch_add(1, Ordering::Relaxed);
         DECIDE[k][2].fetch_add((len as u64).div_ceil(PAGE as u64), Ordering::Relaxed);
         if let Some(began) = began {
-            DECIDE[k][1].fetch_add(16 * began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            let ns = 16 * began.elapsed().as_nanos() as u64;
+            DECIDE[k][1].fetch_add(ns, Ordering::Relaxed);
+            if k != 0 && crate::adapt::on() {
+                crate::adapt::add_time(crate::adapt::Part::Prove, ns, 16);
+            }
         }
         nothing
     }
@@ -6308,6 +6398,14 @@ impl Shadow {
         if crate::host::lazy_land::owes(self.id, from, to - from) {
             return false;
         }
+        // `VICTORY_ADAPTIVE`: the blocks' counters, and on a miss what the
+        // proof below leans on, read before it, as the tokens below.
+        let quiet = if self.quiet_current(from, to) {
+            STAMP_HIT.with(|h| h.set(true));
+            return true;
+        } else {
+            self.quiet_snapshot(from, to)
+        };
         // Capture before proving the answer, never after: a concurrent write
         // during the check must invalidate this token on the next refresh.
         let global = refresh_global().then(|| {
@@ -6369,9 +6467,11 @@ impl Shadow {
         }
         if same {
             remember();
+            self.quiet_store(from, to, quiet.as_ref());
         }
         if same {
-            crate::access::census::count(crate::access::census::Looked::Checked, from, to - from, 0);
+            census_checked(from, to);
+            self.note_walked(from, to, 0);
         }
         #[cfg(feature = "diagnostics")]
         if same {
@@ -6380,6 +6480,151 @@ impl Shadow {
             add(C::Unchanged, (to - from) as u64);
         }
         same
+    }
+
+    /// `VICTORY_ADAPTIVE`: whether `[from, to)` is current by its blocks'
+    /// counters alone ([`Self::quiet_check`]), timed (every sixteenth call,
+    /// counted sixteen times) and counted. Why it is not is kept for the walk
+    /// that follows ([`Self::note_walked`]).
+    fn quiet_current(&self, from: usize, to: usize) -> bool {
+        if self.quiet_blocks.is_empty() {
+            return false;
+        }
+        let n = QUIET_TURN.with(|t| {
+            let n = t.get().wrapping_add(1);
+            t.set(n);
+            n
+        });
+        let began = n.is_multiple_of(16).then(std::time::Instant::now);
+        let miss = self.quiet_check(from, to);
+        if let Some(began) = began {
+            crate::adapt::add_time(crate::adapt::Part::StampCheck, 16 * began.elapsed().as_nanos() as u64, 16);
+        }
+        QUIET_MISS.with(|m| m.set(miss));
+        if miss.is_some() {
+            return false;
+        }
+        crate::adapt::quiet_hit(to - from);
+        crate::access::census::count(crate::access::census::Looked::Stamped, from, to - from, 0);
+        true
+    }
+
+    /// Why `[from, to)` is not current by its blocks' counters (`None`: it
+    /// is): every block of it holds its counter as now and the 4 KiB parts
+    /// the range touches, and what of it the bits do not know lies in the
+    /// asking that stands.
+    fn quiet_check(&self, from: usize, to: usize) -> Option<crate::adapt::Miss> {
+        use crate::adapt::Miss;
+        if from >= to {
+            return Some(Miss::NoStamp);
+        }
+        for block in from / PAGE..to.div_ceil(PAGE) {
+            match self.quiet_block(block, from, to) {
+                None => {}
+                miss => return miss,
+            }
+        }
+        (!crate::watch::known_or_covered(from / PAGE, to.div_ceil(PAGE))).then_some(Miss::Uncovered)
+    }
+
+    /// Why `block`'s part of `[from, to)` is not current by its counter
+    /// (`None`: it is).
+    fn quiet_block(&self, block: usize, from: usize, to: usize) -> Option<crate::adapt::Miss> {
+        use crate::adapt::Miss;
+        let base = self.start as usize / PAGE;
+        let Some(cell) = block.checked_sub(base).and_then(|k| self.quiet_blocks.get(k)) else {
+            return Some(Miss::NoStamp);
+        };
+        let entry = cell.load(Ordering::Acquire);
+        if entry == 0 {
+            return Some(Miss::NoStamp);
+        }
+        if entry >> 16 != crate::watch::block_counter(block) + 1 {
+            return Some(Miss::Counter);
+        }
+        let need = parts_touched(block, from, to);
+        (entry as u16 & need != need).then_some(Miss::NoStamp)
+    }
+
+    /// What a proof of `[from, to)` leans on, read before it: the clears so
+    /// far and each block's counter.
+    fn quiet_snapshot(&self, from: usize, to: usize) -> Option<QuietSnapshot> {
+        if self.quiet_blocks.is_empty() || from >= to {
+            return None;
+        }
+        let clears = self.quiet_clears.load(Ordering::SeqCst);
+        let (first, last) = (from / PAGE, to.div_ceil(PAGE));
+        // Counters made first: a block's change after this read moves it.
+        crate::watch::make_counters(first, last);
+        Some(QuietSnapshot { clears, first, counters: (first..last).map(crate::watch::block_counter).collect() })
+    }
+
+    /// `[from, to)` was proved current as of `snapshot`: each block's 4 KiB
+    /// parts the range holds whole (those of the block outside the copy
+    /// too) go into its entry, joined with what is there under the same
+    /// counter. A clear since the snapshot takes them out again.
+    fn quiet_store(&self, from: usize, to: usize, snapshot: Option<&QuietSnapshot>) {
+        let Some(snapshot) = snapshot else { return };
+        let base = self.start as usize / PAGE;
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let mut stored = Vec::new();
+        for (k, &counter) in snapshot.counters.iter().enumerate() {
+            let block = snapshot.first + k;
+            let Some(cell) = block.checked_sub(base).and_then(|k| self.quiet_blocks.get(k)) else { continue };
+            let parts = parts_held(block, from, to, start, end);
+            if parts == 0 {
+                continue;
+            }
+            let tag = (counter + 1) << 16;
+            let _ = cell.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+                Some(if old >> 16 == counter + 1 { old | u64::from(parts) } else { tag | u64::from(parts) })
+            });
+            stored.push(cell);
+        }
+        if self.quiet_clears.load(Ordering::SeqCst) != snapshot.clears {
+            stored.iter().for_each(|cell| cell.store(0, Ordering::SeqCst));
+        }
+    }
+
+    /// `VICTORY_ADAPTIVE`: what was proved of `[from, to)` goes (the copy's
+    /// bytes there may be other than title memory's, or due).
+    fn quiet_clear(&self, from: usize, to: usize) {
+        if self.quiet_blocks.is_empty() || from >= to {
+            return;
+        }
+        self.quiet_clears.fetch_add(1, Ordering::SeqCst);
+        let base = self.start as usize / PAGE;
+        for block in from / PAGE..to.div_ceil(PAGE) {
+            if let Some(cell) = block.checked_sub(base).and_then(|k| self.quiet_blocks.get(k)) {
+                cell.store(0, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// The runs of `[from, to)` whose blocks are not current by their
+    /// counters, or not known by their bits and outside the asking that
+    /// stands, in order.
+    fn quiet_stale_runs(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for block in from / PAGE..to.div_ceil(PAGE) {
+            if self.quiet_block(block, from, to).is_none() && crate::watch::known_or_covered(block, block + 1) {
+                continue;
+            }
+            let (a, b) = ((block * PAGE).max(from), ((block + 1) * PAGE).min(to));
+            match runs.last_mut() {
+                Some(r) if r.1 == a => r.1 = b,
+                _ => runs.push((a, b)),
+            }
+        }
+        runs
+    }
+
+    /// `VICTORY_ADAPTIVE`: `[from, to)` was walked (`ns`: the update's time,
+    /// 0 for a proof) after this thread's last check missed.
+    fn note_walked(&self, from: usize, to: usize, ns: u64) {
+        if let Some(miss) = QUIET_MISS.with(|m| m.take()) {
+            crate::adapt::walked(self.id, self.start, self.len, to - from, ns, miss);
+        }
     }
 
     /// The pages of `[from, to)` this copy has never taken, clipped to the
@@ -6419,17 +6664,56 @@ impl Shadow {
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
+        // `VICTORY_ADAPTIVE`: refreshes that come here without asking
+        // `nothing_new` first (most of them for view memory) are answered by
+        // the blocks' counters too, and only the blocks that moved are
+        // walked.
+        if !self.quiet_blocks.is_empty()
+            && matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED)
+            && !crate::host::lazy_land::owes(self.id, from, to - from)
+        {
+            if self.quiet_current(from, to) {
+                return 0;
+            }
+            let runs = self.quiet_stale_runs(from, to);
+            if !runs.is_empty() && runs != [(from, to)] {
+                let miss = QUIET_MISS.with(|m| m.get());
+                let mut bytes = 0;
+                for (a, b) in runs {
+                    QUIET_MISS.with(|m| m.set(miss));
+                    bytes += self.update_walk(a, b);
+                }
+                return bytes;
+            }
+        }
+        self.update_walk(from, to)
+    }
+
+    /// [`Self::update_free`] of `[from, to)` past the blocks' counters: the
+    /// watch or the guards asked, the stale pages copied.
+    fn update_walk(&self, from: usize, to: usize) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
             let asking = std::time::Instant::now();
+            let quiet = self.quiet_snapshot(from, to);
+            let walk = quiet.as_ref().map(|_| std::time::Instant::now());
             let asked = crate::watch::writes(from, to, true);
+            if let Some(walk) = walk {
+                crate::adapt::timed(crate::adapt::Part::UpdateAsk, walk);
+            }
             crate::host::REFRESH_T[10].fetch_add(asking.elapsed().as_nanos() as u64, Ordering::Relaxed);
             if let Some((now, written)) = asked {
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
+                let copying = quiet.as_ref().map(|_| std::time::Instant::now());
                 let copied = self.copy_stale(from, to, now, &written);
+                self.quiet_store(from, to, quiet.as_ref());
+                if let (Some(walk), Some(copying)) = (walk, copying) {
+                    crate::adapt::timed(crate::adapt::Part::UpdateCopy, copying);
+                    self.note_walked(from, to, walk.elapsed().as_nanos() as u64);
+                }
                 self.refresh_check(from, to);
-                crate::access::census::count(crate::access::census::Looked::Checked, from, to - from, 0);
+                census_checked(from, to);
                 crate::access::census::uploaded(from, to - from, copied);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -7492,6 +7776,7 @@ impl Shadow {
         };
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         self.changes.fetch_add(1, Ordering::SeqCst);
+        self.quiet_clear(block * PAGE, (block + 1) * PAGE);
         let Some(at) = copied.get_mut(page) else {
             return false;
         };
