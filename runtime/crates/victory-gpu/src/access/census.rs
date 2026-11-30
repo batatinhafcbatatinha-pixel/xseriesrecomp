@@ -7,6 +7,9 @@
 //! * the refreshes checked (`checked`) and the CPU copied up for the GPU to
 //!   read (`up`: the stale pages a refresh copied, the title-memory side of
 //!   the copies and fills);
+//! * with `VICTORY_ADAPTIVE`, what nobody looked at: left out of askings or
+//!   known clean by the bits (`quiet`), and refreshes answered by the copy's
+//!   stamp with no walk (`stamped current`);
 //! * the compares after the lists looked at (`compared`) and the ones put
 //!   back into title memory from the GPU's bytes (`landed`);
 //!
@@ -43,8 +46,13 @@ pub(crate) enum Looked {
     Compared,
     /// Bytes of it put back into title memory.
     Landed,
+    /// Left out of an asking: read-only by `VICTORY_ADAPTIVE` (`crate::adapt`).
+    Quiet,
+    /// A refresh's range answered current by `VICTORY_ADAPTIVE`'s stamp
+    /// (no dirty page there since it was last proved: nothing walked).
+    Stamped,
 }
-const LOOKED: usize = 6;
+const LOOKED: usize = 8;
 /// Then: ms of the askings, CPU read faults, CPU write faults.
 const MS: usize = LOOKED;
 const READS: usize = LOOKED + 1;
@@ -143,7 +151,8 @@ pub(crate) fn line_of(t: &Taken, frames: f64, live: &[u64; CLASSES], mixing: sup
         let a = &t.allocs[class as usize];
         let ab = &t.alloc_bytes[class as usize];
         classes.push(format!(
-            "{}: watch {:.1} MB {:.2} ms, guards {:.1} MB, checked {:.1} MB, up {:.1} MB, compared {:.1} MB, landed {:.1} MB, \
+            "{}: watch {:.1} MB {:.2} ms, guards {:.1} MB, checked {:.1} MB, up {:.1} MB, compared {:.1} MB, landed {:.1} MB, quiet {:.1} MB, \
+             stamped current {:.1} MB, \
              cpu faults {:.1} read {:.1} write; live {:.0} MB; allocs <64K {} ({:.1} MB) <1M {} ({:.1} MB) <16M {} ({:.1} MB) \
              more {} ({:.1} MB)",
             class.name(),
@@ -154,6 +163,8 @@ pub(crate) fn line_of(t: &Taken, frames: f64, live: &[u64; CLASSES], mixing: sup
             mb(c[Looked::Uploaded as usize]),
             mb(c[Looked::Compared as usize]),
             mb(c[Looked::Landed as usize]),
+            mb(c[Looked::Quiet as usize]),
+            mb(c[Looked::Stamped as usize]),
             per(c[READS]),
             per(c[WRITES]),
             live[class as usize] as f64 / 1e6,
@@ -234,6 +245,8 @@ static FRAMES: AtomicU64 = AtomicU64::new(0);
 
 /// A frame was presented: the line, once [`EVERY`] seconds have passed.
 pub(crate) fn presented() {
+    #[cfg(windows)]
+    crate::adapt::presented();
     if !on() {
         return;
     }

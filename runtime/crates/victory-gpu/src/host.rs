@@ -11027,6 +11027,34 @@ fn submit_split_line(frames: f64) {
         }
     }
     {
+        // Every build: the protection changes by why, and by size.
+        use crate::watch::{GUARDED_AGAIN, PROTECT_SIZES, PROTECT_WHY, Why};
+        let by: Vec<[f64; 4]> = PROTECT_WHY.iter().map(|w| std::array::from_fn(|i| w[i].swap(0, Ordering::Relaxed) as f64 / frames)).collect();
+        let sizes: [f64; 4] = std::array::from_fn(|i| PROTECT_SIZES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        let again: [f64; 2] = std::array::from_fn(|i| GUARDED_AGAIN[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        let joined: [f64; 2] = std::array::from_fn(|i| crate::watch::JOINED_OPENS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        if by.iter().map(|w| w[0]).sum::<f64>() > 0.0 {
+            let parts: Vec<String> = by
+                .iter()
+                .zip(Why::NAMES)
+                .filter(|(w, _)| w[0] > 0.0)
+                .map(|(w, name)| format!("{name} {:.0} in {:.1} ms ({:.0} blocks, {:.0} found so already)", w[0], w[1] / 1e6, w[2], w[3]))
+                .collect();
+            tracing::info!(
+                "protection changes per frame, all threads, by why: {}; by blocks of 64 KiB a call: 1 {:.0}, 2-3 {:.0}, 4-15 {:.0}, 16 or more {:.0}; blocks guarded again that were guarded in the same frame {:.0}, in the frame before {:.0}; opens of neighbouring blocks joined into one call {:.0} ({:.0} blocks)",
+                parts.join(", "),
+                sizes[0],
+                sizes[1],
+                sizes[2],
+                sizes[3],
+                again[0],
+                again[1],
+                joined[0],
+                joined[1],
+            );
+        }
+    }
+    {
         // Every build: the decisions that a copy copies nothing, by answer.
         let d: [[f64; 3]; 3] = std::array::from_fn(|k| std::array::from_fn(|i| crate::shadow::DECIDE[k][i].swap(0, Ordering::Relaxed) as f64 / frames));
         if d.iter().map(|x| x[0]).sum::<f64>() > 0.0 {
@@ -15022,6 +15050,133 @@ mod refresh_tests {
         shadow.update(region, PAGE);
         assert_eq!(unsafe { data.read() }, 3);
         crate::watch::ask_once_end();
+    }
+
+    /// `VICTORY_ADAPTIVE`: a copy with no dirty page since it was proved
+    /// current is answered by its stamp, with nothing walked, while another
+    /// copy's write is found; with no asking standing the stamp answers
+    /// nothing for write-watched memory.
+    #[test]
+    fn adaptive_refresh_skips_copies_with_no_dirty_page() {
+        crate::adapt::on_in_test();
+        let (a, b) = (title(PAGE, false), title(PAGE, false));
+        let (da, db) = (memory(PAGE), memory(PAGE));
+        let sa = Shadow::unbacked(a as u64, da, PAGE as u64, false);
+        let sb = Shadow::unbacked(b as u64, db, PAGE as u64, false);
+        // SAFETY (all): the test owns the allocations and their copies.
+        unsafe {
+            std::ptr::write_bytes(a as *mut u8, 1, PAGE);
+            std::ptr::write_bytes(b as *mut u8, 1, PAGE);
+        }
+        sa.update(a, PAGE);
+        sb.update(b, PAGE);
+        let both = [(a, a + PAGE), (b, b + PAGE)];
+        crate::watch::ask_once(&both);
+        assert!(sa.nothing_new(a, PAGE) && sb.nothing_new(b, PAGE));
+        let hits = crate::adapt::quiet_hits();
+        assert!(sa.nothing_new(a, PAGE));
+        assert!(crate::adapt::quiet_hits() > hits, "a repeat walks nothing");
+        // An update with no `nothing_new` before it is answered so too.
+        let hits = crate::adapt::quiet_hits();
+        assert_eq!(sa.update(a, PAGE), 0);
+        assert!(crate::adapt::quiet_hits() > hits, "an update walks nothing either");
+        // Another range of the same copy keeps its own stamp.
+        assert_eq!(sa.update(a + 4096, 8192), 0);
+        assert_eq!(sa.update(a + 4096, 8192), 0);
+        let hits = crate::adapt::quiet_hits();
+        assert!(sa.nothing_new(a, PAGE) && sa.nothing_new(a + 4096, 8192));
+        assert!(crate::adapt::quiet_hits() >= hits + 2, "both ranges stamped");
+        crate::watch::ask_once_end();
+        // Written at b alone: the next asking finds it there.
+        unsafe { (b as *mut u8).add(4096 * 3).write_volatile(2) };
+        crate::watch::ask_once(&both);
+        let hits = crate::adapt::quiet_hits();
+        assert!(sa.nothing_new(a, PAGE));
+        assert_eq!(crate::adapt::quiet_hits(), hits + 1, "the clean copy costs no walk");
+        assert!(!sb.nothing_new(b, PAGE), "the written one is due");
+        let why = crate::adapt::walked_why(sb.id());
+        sb.update(b, PAGE);
+        assert!(crate::adapt::walked_why(sb.id())[crate::adapt::Miss::Counter as usize] > why[crate::adapt::Miss::Counter as usize], "walked: its blocks' counter moved");
+        assert_eq!(unsafe { db.add(4096 * 3).read() }, 2);
+        assert!(sb.nothing_new(b, PAGE));
+        crate::watch::ask_once_end();
+        // No asking stands: the write is not missed.
+        unsafe { (a as *mut u8).write_volatile(3) };
+        assert!(!sa.nothing_new(a, PAGE));
+        sa.update(a, PAGE);
+        assert_eq!(unsafe { da.read() }, 3);
+    }
+
+    /// `VICTORY_ADAPTIVE`: a copy of view memory (guarded, known by its
+    /// bits) with nothing written since it was proved current is answered by
+    /// its stamp, by an update as by `nothing_new`, with or without an asking
+    /// standing; a write through the view is not missed.
+    #[test]
+    fn adaptive_view_copies_are_stamped_current() {
+        crate::adapt::on_in_test();
+        let v = title(2 * PAGE, true);
+        let data = memory(2 * PAGE);
+        let shadow = Shadow::unbacked(v as u64, data, 2 * PAGE as u64, false);
+        unsafe { std::ptr::write_bytes(v as *mut u8, 1, 2 * PAGE) };
+        shadow.update(v, 2 * PAGE);
+        shadow.update(v, 2 * PAGE);
+        shadow.update(v, 2 * PAGE);
+        let hits = crate::adapt::quiet_hits();
+        assert_eq!(shadow.update(v, 2 * PAGE), 0);
+        assert!(crate::adapt::quiet_hits() > hits, "an update of a clean view copy walks nothing");
+        let hits = crate::adapt::quiet_hits();
+        assert!(shadow.nothing_new(v, 2 * PAGE));
+        assert!(crate::adapt::quiet_hits() > hits);
+        // Another range of it has a stamp of its own.
+        assert!(shadow.nothing_new(v + 100, 4096));
+        let hits = crate::adapt::quiet_hits();
+        assert!(shadow.nothing_new(v + 100, 4096));
+        assert!(crate::adapt::quiet_hits() > hits);
+        unsafe { ((v + PAGE + 8) as *mut u8).write_volatile(7) };
+        assert!(!shadow.nothing_new(v, 2 * PAGE));
+        shadow.update(v, 2 * PAGE);
+        assert_eq!(unsafe { data.add(PAGE + 8).read() }, 7);
+    }
+
+    /// `VICTORY_ADAPTIVE`: a copy refreshed in many ranges (more than any
+    /// number of range stamps) is answered for each by its blocks' counters;
+    /// a write walks only its block; shader ranges declared there take the
+    /// proof back.
+    #[test]
+    fn adaptive_many_ranges_of_one_copy_walk_only_the_written_block() {
+        crate::adapt::on_in_test();
+        const BLOCKS: usize = 8;
+        let v = title(BLOCKS * PAGE, true);
+        let data = memory(BLOCKS * PAGE);
+        let shadow = Shadow::unbacked(v as u64, data, (BLOCKS * PAGE) as u64, false);
+        unsafe { std::ptr::write_bytes(v as *mut u8, 1, BLOCKS * PAGE) };
+        // Fifty ranges of 256 bytes to 9 KiB here and there.
+        let ranges: Vec<(usize, usize)> = (0..50).map(|k| (v + k * 10_007 % (BLOCKS * PAGE - 10_000), 256 + k * 180)).collect();
+        for _ in 0..3 {
+            for &(at, len) in &ranges {
+                shadow.update(at, len);
+            }
+        }
+        let hits = crate::adapt::quiet_hits();
+        for &(at, len) in &ranges {
+            assert_eq!(shadow.update(at, len), 0);
+            assert!(shadow.nothing_new(at, len));
+        }
+        assert_eq!(crate::adapt::quiet_hits(), hits + 100, "every range answered, none walked");
+        shadow.update(v, BLOCKS * PAGE);
+        shadow.update(v, BLOCKS * PAGE);
+        // One block written: a refresh of the whole walks that block alone.
+        unsafe { ((v + 5 * PAGE + 100) as *mut u8).write_volatile(9) };
+        let walked = crate::adapt::walked_bytes(shadow.id());
+        shadow.update(v, BLOCKS * PAGE);
+        assert_eq!(unsafe { data.add(5 * PAGE + 100).read() }, 9);
+        assert_eq!(crate::adapt::walked_bytes(shadow.id()) - walked, PAGE as u64, "the written block alone");
+        shadow.update(v, BLOCKS * PAGE);
+        assert!(shadow.nothing_new(v, BLOCKS * PAGE));
+        // Shader writes declared there: the proof of those blocks goes.
+        shadow.writing(v + PAGE, 16);
+        assert!(!shadow.nothing_new(v + PAGE, 16));
+        assert!(shadow.nothing_new(v + 3 * PAGE, 16), "other blocks keep theirs");
     }
 
     /// Whatever is written where, by the title or by us, and whichever
