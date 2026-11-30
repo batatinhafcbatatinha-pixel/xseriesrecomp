@@ -1685,3 +1685,50 @@ fn paired_only_list_parses_and_matches_hash_prefixes() {
     assert!(!super::hash_listed("", &only));
     assert!(!super::hash_listed("0a5ecfee6b79e13b", &[]));
 }
+
+/// The counts of `native` with `VICTORY_SHADER_BRANCH_LOADS` on or off (the thread's own
+/// setting).
+fn census_with_branch_loads(native: &NativeProgram, on: bool) -> super::census::Census {
+    let was = lower::TEST_BRANCH_LOADS.replace(Some(on));
+    let census = census_at_level(native, 0);
+    lower::TEST_BRANCH_LOADS.set(was);
+    census
+}
+
+/// A buffer load under a lane guard, read after the guard ends: without
+/// `VICTORY_SHADER_BRANCH_LOADS` every lane loads and a select keeps the old value; with it the
+/// load is in a branch on the guard and a phi joins the old value (valid DXIL either way).
+#[test]
+fn a_guarded_load_is_branched_with_the_switch() {
+    let words = [
+        0x7D86_0000, // v_cmp_le_u32 vcc, s0, v0
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0x38 << 26 | 0x0C << 18,
+        0x80 << 24 | 2 << 16 | 4 << 8, // buffer_load_dword v4, off, s[8:11], 0
+        0xBEFE_040C,                   // s_mov_b64 exec, s[12:13]
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16 | 4 << 8, // buffer_store_dword v4, off, s[8:11], 0
+    ];
+    for wave64 in [true] {
+        let native = native_of(&words, wave64, 64);
+        let (off, on) = (census_with_branch_loads(&native, false), census_with_branch_loads(&native, true));
+        assert!(count(&off, "guard_select") >= 1, "wave64={wave64}");
+        assert_eq!(count(&on, "guard_select"), 0, "wave64={wave64}");
+        assert!(count(&on, "phi") > count(&off, "phi"), "wave64={wave64}");
+        assert_eq!(count(&on, "buffer_load"), count(&off, "buffer_load"), "wave64={wave64}");
+        assert!(count(&on, "blocks") > count(&off, "blocks"), "wave64={wave64}");
+    }
+}
+
+/// A load every lane that reaches it runs has no guard: the switch changes nothing.
+#[test]
+fn an_unguarded_load_is_not_branched() {
+    let words = [
+        0x38 << 26 | 0x0C << 18,
+        0x80 << 24 | 2 << 16 | 4 << 8, // buffer_load_dword v4, off, s[8:11], 0
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16 | 4 << 8, // buffer_store_dword v4, off, s[8:11], 0
+    ];
+    let native = native_of(&words, true, 64);
+    assert_eq!(census_with_branch_loads(&native, true), census_with_branch_loads(&native, false));
+}

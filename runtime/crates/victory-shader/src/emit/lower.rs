@@ -302,6 +302,9 @@ struct Lower<'a> {
     /// In the instruction being lowered: the host copy its root view's bytes
     /// are in ([`Lower::root_memory`]).
     root_copy: Option<V>,
+    /// Inside [`Lower::branched_load`]'s branch: every lane there runs the instruction, so
+    /// [`Lower::guard`] answers none.
+    unguarded: bool,
     /// Whether the page [`Lower::memory`] last looked for has a copy.
     page_there: Option<V>,
     mask_phis: HashMap<Value, V>,
@@ -1546,7 +1549,33 @@ thread_local! {
     pub(super) static TEST_LEAN: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     /// A test's setting of `VICTORY_SHADER_MEM`, for its thread only.
     pub(super) static TEST_MEM: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's setting of `VICTORY_SHADER_BRANCH_LOADS`, for its thread only.
+    pub(super) static TEST_BRANCH_LOADS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(super) static TEST_HOST_WAVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// A memory read that needs no other lane: buffer and global loads, image loads, and image
+/// samples and gathers with an explicit level or explicit derivatives (implicit derivatives
+/// need the quad's lanes, which a branch may leave out) ([`Lower::branched_load`]).
+pub(super) fn load_without_derivatives(inst: &Inst) -> bool {
+    let name = inst.name();
+    match &inst.fields {
+        Fields::Buffer { lds, tfe, .. } => {
+            !*lds && !*tfe && (name.starts_with("buffer_load_") || name.starts_with("tbuffer_load_"))
+        }
+        Fields::Flat { lds, .. } => !*lds && name.starts_with("global_load_"),
+        Fields::Image { .. } if name.starts_with("image_bvh") => false,
+        Fields::Image { .. } => {
+            if name.starts_with("image_load") || name.starts_with("image_msaa_load") {
+                return true;
+            }
+            let rest = name
+                .strip_prefix("image_sample")
+                .or_else(|| name.strip_prefix("image_gather4"));
+            rest.is_some_and(|rest| rest.split('_').any(|t| matches!(t, "l" | "lz" | "d" | "cd")))
+        }
+        _ => false,
+    }
 }
 
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
@@ -2089,6 +2118,7 @@ impl<'a> Lower<'a> {
             stale: HashSet::new(),
             coherent: HashSet::new(),
             root_copy: None,
+            unguarded: false,
             page_there: None,
             ordered: if x.native.stage == HwStage::Ps {
                 ordered_section(p)
@@ -5239,6 +5269,9 @@ impl<'a> Lower<'a> {
     }
 
     fn guard(&mut self, b: usize, i: usize) -> Result<Option<V>, Why> {
+        if self.unguarded {
+            return Ok(None);
+        }
         match self.x.st.guards[b][i] {
             None => Ok(None),
             Some(g) => Ok(Some(self.boolean(g, self.cur)?)),
@@ -5375,6 +5408,92 @@ impl<'a> Lower<'a> {
         let head = self.cur;
         self.cur = then;
         Some((head, join))
+    }
+
+    /// `VICTORY_SHADER_BRANCH_LOADS=1` ([`super::branch_loads`]): a load (`lower` lowers it)
+    /// under a lane guard is made in a branch on the guard; the registers it writes take its
+    /// results in the lanes that ran it and their old values in the others (phis at the join,
+    /// as the guard's selects gave). Anything else, or without the switch: `lower` as it is.
+    fn branched_load(
+        &mut self,
+        inst: &Inst,
+        b: usize,
+        i: usize,
+        lower: impl FnOnce(&mut Self) -> Result<(), Why>,
+    ) -> Result<(), Why> {
+        if !super::branch_loads() || self.unguarded || !load_without_derivatives(inst) {
+            return lower(self);
+        }
+        if inst.writes.is_empty() || inst.writes.iter().any(|&(reg, _)| !matches!(reg, Reg::V(_))) {
+            return lower(self);
+        }
+        let Some(g) = self.guard(b, i)? else {
+            return lower(self);
+        };
+        // The old values, where every lane is (as `write_placed` reads them).
+        let mut outs = Vec::with_capacity(inst.writes.len());
+        for &(reg, new) in &inst.writes {
+            let old = if self.x.st.quiet.contains(&new) {
+                None
+            } else {
+                inst.read(reg).map(|o| self.i32_of(o))
+            };
+            let old = match old {
+                Some(Ok(o)) => o,
+                _ => self.s.m.i32(0),
+            };
+            outs.push((new, old));
+        }
+        let at = self.begin_guarded(Some(g));
+        let head = at.map(|(head, _)| head);
+        self.unguarded = true;
+        let r = lower(self);
+        self.unguarded = false;
+        // Each register's value at the end of the branch (in its last block).
+        let mut inside = Vec::with_capacity(outs.len());
+        for &(new, old) in &outs {
+            let x = match (&r, self.vals.get(&new)) {
+                (Ok(()), Some(&Val::I32(x))) => Some(x),
+                (Ok(()), Some(&Val::Bit(x))) => Some(self.s.m.cast(self.cur, Cast::ZExt, x, self.s.t.i32)),
+                _ => None,
+            };
+            inside.push((x.unwrap_or(old), old, x.is_some()));
+        }
+        let pairs: Vec<(V, V)> = inside.iter().map(|&(x, old, _)| (x, old)).collect();
+        let joined = self.end_guarded(at, &pairs);
+        for ((&(new, _), &(_, _, made)), phi) in outs.iter().zip(&inside).zip(joined) {
+            if made {
+                self.vals.insert(new, Val::I32(phi));
+            }
+        }
+        if let Some(head) = head {
+            self.inherit(head, self.cur);
+        }
+        r
+    }
+
+    /// What was made once per block in `from` (lane booleans, handles, page lookups, strides)
+    /// holds in `to` too, which `from` dominates: [`Lower::branched_load`]'s join goes on with
+    /// them instead of making them again.
+    fn inherit(&mut self, from: usize, to: usize) {
+        let bools: Vec<_> = self.bools.iter().filter(|(k, _)| k.0 == from).map(|(k, &v)| ((to, k.1), v)).collect();
+        self.bools.extend(bools);
+        let handles: Vec<_> = self
+            .handles
+            .iter()
+            .filter(|(k, _)| k.0 == from)
+            .map(|(k, &v)| ((to, k.1, k.2, k.3, k.4), v))
+            .collect();
+        self.handles.extend(handles);
+        let pages: Vec<_> = self
+            .pages
+            .iter()
+            .filter(|(k, _)| k.0 == from)
+            .map(|(k, &v)| ((to, k.1, k.2, k.3, k.4), v))
+            .collect();
+        self.pages.extend(pages);
+        let strides: Vec<_> = self.strides.iter().filter(|(k, _)| k.0 == from).map(|(k, &v)| ((to, k.1, k.2), v)).collect();
+        self.strides.extend(strides);
     }
 
     /// Ends guarded code; each (value inside, value outside) becomes a phi.
@@ -6489,11 +6608,13 @@ impl<'a> Lower<'a> {
                     .bvh(inst, b, i)
                     .map_err(|why| unsupported(offset, why));
             }
-            Fields::Image { .. } => self.image(inst, b, i),
-            Fields::Buffer { .. } => self.buffer(inst, b, i),
+            Fields::Image { .. } => self.branched_load(inst, b, i, |l| l.image(inst, b, i)),
+            Fields::Buffer { .. } => self.branched_load(inst, b, i, |l| l.buffer(inst, b, i)),
             Fields::Exp { .. } => self.export(b, i),
             Fields::Ds { .. } => self.ds(inst, b, i),
-            Fields::Flat { .. } if name.starts_with("global_") => self.flat(inst, b, i),
+            Fields::Flat { .. } if name.starts_with("global_") => {
+                self.branched_load(inst, b, i, |l| l.flat(inst, b, i))
+            }
             Fields::Flat { .. } => Err("flat memory"),
         };
         if ordered && r.is_ok() {

@@ -3258,6 +3258,9 @@ fn host_texture_as(
                 &mut texture,
             )
         }
+    } else if let Some(t) = castable_texture(&host.device, &heap, &d, state, clear_value.as_ref()) {
+        texture = Some(t);
+        Ok(())
     } else {
         // SAFETY: the description has the host layout (checked size, same
         // fields); the out pointer is ours.
@@ -3297,6 +3300,145 @@ fn host_texture_as(
         });
     }
     texture
+}
+
+/// Marks a host texture made castable ([`castable_texture`]), as private
+/// data of the texture itself (it goes with it).
+#[cfg(windows)]
+const CASTABLE: windows::core::GUID = windows::core::GUID::from_u128(0x6a1c_52e3_9b0f_4d7e_8c21_3f5a_0b9d_e417);
+
+/// Under `crate::usage::alias_view` on a host with relaxed format casting:
+/// a texture shaders write (unordered access; a target too, not depth; one
+/// sample) of a 32-bit texel format, made with the castable formats
+/// `crate::usage::castable_formats` lists, so views the title places in its
+/// memory in another of them are views of it (no copy through a buffer).
+/// `None` (made as before) otherwise, or if the host refuses it.
+#[cfg(windows)]
+fn castable_texture(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    heap: &windows::Win32::Graphics::Direct3D12::D3D12_HEAP_PROPERTIES,
+    d: &ResourceDesc,
+    state: u32,
+    clear: Option<&[u32; 5]>,
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::core::Interface;
+    const DEPTH: u32 = 2;
+    const UNORDERED: u32 = 4;
+    if !crate::usage::alias_view()
+        || d.flags & UNORDERED == 0
+        || d.flags & DEPTH != 0
+        || d.sample_count > 1
+        || !casting_support().1
+    {
+        return None;
+    }
+    let formats: Vec<DXGI_FORMAT> =
+        crate::usage::castable_formats(d.format).into_iter().map(|f| DXGI_FORMAT(f as i32)).collect();
+    if formats.is_empty() {
+        return None;
+    }
+    let layout = initial_layout(crate::host::legal_for(d.flags, crate::host::texture_state(state)))?;
+    let device = device.cast::<ID3D12Device10>().ok()?;
+    // SAFETY: `d` has the host layout of a resource description.
+    let plain = unsafe { *(std::ptr::from_ref(d).cast::<D3D12_RESOURCE_DESC>()) };
+    let desc = D3D12_RESOURCE_DESC1 {
+        Dimension: plain.Dimension,
+        Alignment: plain.Alignment,
+        Width: plain.Width,
+        Height: plain.Height,
+        DepthOrArraySize: plain.DepthOrArraySize,
+        MipLevels: plain.MipLevels,
+        Format: plain.Format,
+        SampleDesc: plain.SampleDesc,
+        Layout: plain.Layout,
+        Flags: plain.Flags,
+        SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
+    };
+    let mut texture: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation into our out pointer; the list outlives it.
+    let made = unsafe {
+        device.CreateCommittedResource3(
+            heap,
+            crate::host::not_resident(),
+            &desc,
+            layout,
+            // The same layout: format, then color or depth and stencil.
+            clear.map(|v| std::ptr::from_ref(v).cast()),
+            None::<&ID3D12ProtectedResourceSession>,
+            Some(&formats),
+            &mut texture,
+        )
+    };
+    if let Err(e) = &made {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(error = %e, format = d.format, "a castable texture refused (VICTORY_ALIAS_VIEW=1): made as before");
+        }
+        return None;
+    }
+    let texture = texture?;
+    let one = 1u32;
+    // SAFETY: four bytes of ours, copied by the call.
+    let _ = unsafe { texture.SetPrivateData(&CASTABLE, 4, Some(std::ptr::from_ref(&one).cast())) };
+    if CASTABLE_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+        tracing::info!(format = d.format, castable = formats.len(), "first castable texture (VICTORY_ALIAS_VIEW=1)");
+    }
+    Some(texture)
+}
+
+/// Textures [`castable_texture`] made, since the start.
+#[cfg(windows)]
+static CASTABLE_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether host texture `texture` was made castable ([`castable_texture`]).
+#[cfg(windows)]
+pub(crate) fn made_castable(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool {
+    let mut value = 0u32;
+    let mut size = 4u32;
+    // SAFETY: four bytes of ours.
+    let got = unsafe { texture.GetPrivateData(&CASTABLE, &mut size, Some((&raw mut value).cast())) };
+    got.is_ok() && size == 4 && value == 1
+}
+
+/// The barrier layout a texture made in legacy state `state` starts in
+/// (the layouts that state stands for); `None` for a state with no single
+/// layout.
+#[cfg(windows)]
+fn initial_layout(state: u32) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_LAYOUT> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    Some(match initial_layout_of(state)? {
+        0 => D3D12_BARRIER_LAYOUT_COMMON,
+        1 => D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+        2 => D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+        3 => D3D12_BARRIER_LAYOUT_COPY_SOURCE,
+        4 => D3D12_BARRIER_LAYOUT_COPY_DEST,
+        6 => D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+        _ => D3D12_BARRIER_LAYOUT_GENERIC_READ,
+    })
+}
+
+/// [`initial_layout`] as an index: common 0, unordered access 1, shader
+/// resource 2, copy source 3, copy destination 4, generic read 5, render
+/// target 6.
+fn initial_layout_of(state: u32) -> Option<u8> {
+    const TARGET: u32 = 0x4;
+    const UNORDERED: u32 = 0x8;
+    const SHADER: u32 = 0x40 | 0x80;
+    const COPY_DEST: u32 = 0x400;
+    const COPY_SOURCE: u32 = 0x800;
+    const GENERIC_READ: u32 = 0x1 | 0x2 | 0x40 | 0x80 | 0x200 | 0x800;
+    Some(match state {
+        0 => 0,
+        UNORDERED => 1,
+        TARGET => 6,
+        s if s & SHADER != 0 && s & !SHADER == 0 => 2,
+        COPY_SOURCE => 3,
+        COPY_DEST => 4,
+        s if s & !GENERIC_READ == 0 => 5,
+        _ => return None,
+    })
 }
 
 /// The host copy of title texture `this` if it is made and was made
@@ -4073,6 +4215,21 @@ pub(crate) fn test_buffer(width: u64) -> This {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[test]
+    fn a_castable_texture_starts_in_the_layout_of_its_state() {
+        assert_eq!(initial_layout_of(0), Some(0));
+        assert_eq!(initial_layout_of(0x8), Some(1));
+        assert_eq!(initial_layout_of(0x40 | 0x80), Some(2));
+        assert_eq!(initial_layout_of(0x80), Some(2));
+        assert_eq!(initial_layout_of(0x800), Some(3));
+        assert_eq!(initial_layout_of(0x400), Some(4));
+        assert_eq!(initial_layout_of(0x40 | 0x800), Some(5));
+        assert_eq!(initial_layout_of(0x4), Some(6));
+        // Unordered access with a read: no single layout.
+        assert_eq!(initial_layout_of(0x8 | 0x40), None);
+        assert_eq!(initial_layout_of(0x4 | 0x8), None);
+    }
 
     // Slot eviction's tests: memory stack by skornuta (skornuta/victory-memory-stack 57fb136,
     // GPL-3.0).

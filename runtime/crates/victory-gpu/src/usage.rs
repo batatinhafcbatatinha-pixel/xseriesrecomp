@@ -44,7 +44,9 @@
 //!    family where the host casts fully typed formats or the texture is
 //!    typeless) is made a view of that texture itself ([`shared`]): one
 //!    allocation, no copy through a buffer at every use. Formats of another
-//!    family keep the copy (`crate::texture::alias`). Buffer views of the same
+//!    family keep the copy (`crate::texture::alias`), except under
+//!    `VICTORY_ALIAS_VIEW=1` ([`alias_view`]), which also shares without
+//!    `VICTORY_RESIDENCY` and across families for textures made castable. Buffer views of the same
 //!    range already share one copy (`crate::shadow`, by address).
 //!
 //! The line in the log, once a second: "residency (VICTORY_RESIDENCY=1)".
@@ -273,7 +275,9 @@ pub(crate) fn class_fit(start: u64, size: u64, len: u64, align: u64) -> Option<(
 /// another of the same family does where the texture is typeless or the host
 /// casts fully typed formats (`CastingFullyTypedFormatSupported`); any other
 /// does not.
-pub(crate) fn share_format(own: u32, view: u32, cast_fully_typed: bool) -> Option<u32> {
+/// `castable`: the texture was made with [`castable_formats`] of its format
+/// (`VICTORY_ALIAS_VIEW=1`), so a view in any of them shares too.
+pub(crate) fn share_format(own: u32, view: u32, cast_fully_typed: bool, castable: bool) -> Option<u32> {
     use crate::resource::family;
     if view == 0 || own == 0 {
         return None;
@@ -282,7 +286,42 @@ pub(crate) fn share_format(own: u32, view: u32, cast_fully_typed: bool) -> Optio
         return Some(own);
     }
     let typeless = family(own) == own && family(own + 1) == own;
-    (family(view) == family(own) && (typeless || cast_fully_typed)).then_some(view)
+    if family(view) == family(own) && (typeless || cast_fully_typed) {
+        return Some(view);
+    }
+    (castable && castable_formats(own).contains(&view)).then_some(view)
+}
+
+/// `VICTORY_ALIAS_VIEW` (read once; xseriesrecomp RUNTIME-SWITCHES style):
+/// unset or `0` keeps the copy through a buffer (`crate::texture::alias`)
+/// at every read of a view the title placed in the memory of a texture the
+/// host writes, in another format (outside `VICTORY_RESIDENCY=1`'s sharing
+/// within a family); `1` makes such views views of that texture itself,
+/// within a family and, where the host has relaxed format casting
+/// (`RelaxedFormatCastingSupported`), across families too: textures
+/// shaders write (unordered access, also targets, not depth) of 32-bit texels are
+/// made with the list of fully typed 32-bit formats they may be viewed in
+/// ([`castable_formats`]; R32_UINT written by compute and read as
+/// R9G9B9E5). No copy, no buffer, the same bits read.
+pub(crate) fn alias_view() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_VIEW").is_some_and(|v| v == "1"))
+}
+
+/// The fully typed formats of 32-bit single texels a texture of format
+/// `own` (one of them) is made castable to under `VICTORY_ALIAS_VIEW=1`;
+/// empty for any other format. Depth, typeless, console-only and the
+/// XR-bias format are left out.
+pub(crate) fn castable_formats(own: u32) -> Vec<u32> {
+    use crate::resource::{element, family};
+    let typed32 = |f: u32| {
+        let typeless = family(f) == f && family(f + 1) == f;
+        f <= 115 && element(f) == Some((4, 1)) && !typeless && !matches!(f, 40 | 45 | 46 | 47 | 89)
+    };
+    if !typed32(own) {
+        return Vec::new();
+    }
+    (1..=115).filter(|&f| typed32(f)).collect()
 }
 
 // The parts that need the host.
@@ -558,15 +597,25 @@ pub(crate) fn pass(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device, 
 /// writes, that texture (held) and the format a view of its host copy takes;
 /// `None` keeps the alias copy (or there is no such texture).
 pub(crate) fn shared(this: crate::object::This, view: Option<u32>) -> Option<(crate::resource::Held, u32)> {
-    if !on() {
+    if !on() && !alias_view() {
         return None;
     }
     let source = crate::resource::alias_of(this)?;
     let host = crate::resource::host_resource(source.get())?;
     // SAFETY: a live resource.
-    let own = unsafe { host.GetDesc() }.Format.0 as u32;
+    let d = unsafe { host.GetDesc() };
+    // (A view of it could not be made: the slot keeps the copy.)
+    if d.Flags.0 & windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 != 0 {
+        return None;
+    }
+    let own = d.Format.0 as u32;
     let format = match view {
-        Some(view) => share_format(own, view, crate::resource::casting_support().0)?,
+        Some(view) => share_format(
+            own,
+            view,
+            crate::resource::casting_support().0,
+            alias_view() && crate::resource::made_castable(host),
+        )?,
         // Without a description the view cannot name another format.
         None => {
             let its = crate::resource::pc_format(crate::resource::texture_format(this)?);
@@ -757,15 +806,43 @@ mod tests {
     #[test]
     fn views_share_within_a_family_and_copy_across() {
         // R8G8B8A8_UNORM (28) and _UNORM_SRGB (29): one family (27).
-        assert_eq!(share_format(28, 28, false), Some(28));
-        assert_eq!(share_format(28, 29, true), Some(29));
-        assert_eq!(share_format(28, 29, false), None, "a typed texture without casts");
+        assert_eq!(share_format(28, 28, false, false), Some(28));
+        assert_eq!(share_format(28, 29, true, false), Some(29));
+        assert_eq!(share_format(28, 29, false, false), None, "a typed texture without casts");
         // Typeless (27) is viewed in any of its family.
-        assert_eq!(share_format(27, 29, false), Some(29));
+        assert_eq!(share_format(27, 29, false, false), Some(29));
         // R32_UINT (42) and R9G9B9E5_SHAREDEXP (67): another family, the copy.
-        assert_eq!(share_format(42, 67, true), None);
+        assert_eq!(share_format(42, 67, true, false), None);
         // R32_UINT and R32_FLOAT (41): family R32_TYPELESS (39).
-        assert_eq!(share_format(42, 41, true), Some(41));
-        assert_eq!(share_format(0, 41, true), None);
+        assert_eq!(share_format(42, 41, true, false), Some(41));
+        assert_eq!(share_format(0, 41, true, false), None);
+    }
+
+    #[test]
+    fn a_castable_texture_shares_with_views_of_any_32_bit_format() {
+        // R32_UINT made castable: viewed as R9G9B9E5, no copy.
+        assert_eq!(share_format(42, 67, false, true), Some(67));
+        // R11G11B10_FLOAT (26) as R8G8B8A8_UNORM_SRGB (29).
+        assert_eq!(share_format(26, 29, false, true), Some(29));
+        // Another texel width is never shared: R16G16B16A16_FLOAT (10).
+        assert_eq!(share_format(42, 10, true, true), None);
+        // Depth (40) is not in the list.
+        assert_eq!(share_format(42, 40, false, true), None);
+    }
+
+    #[test]
+    fn castable_formats_are_the_typed_32_bit_ones() {
+        let list = castable_formats(42);
+        for f in [24, 26, 28, 29, 31, 34, 41, 42, 43, 67, 87, 91] {
+            assert!(list.contains(&f), "{f}");
+        }
+        for f in [23, 27, 39, 40, 44, 45, 46, 47, 89, 90, 10, 116] {
+            assert!(!list.contains(&f), "{f}");
+        }
+        // Formats of other widths, depth and typeless ones get none.
+        assert!(castable_formats(10).is_empty());
+        assert!(castable_formats(40).is_empty());
+        assert!(castable_formats(39).is_empty());
+        assert!(castable_formats(71).is_empty());
     }
 }

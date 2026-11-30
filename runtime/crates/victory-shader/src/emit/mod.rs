@@ -425,6 +425,22 @@ pub(crate) fn mem_f16() -> bool {
     mem_level() >= 2
 }
 
+/// `VICTORY_SHADER_BRANCH_LOADS=1` (off when unset): a memory load or a sample without
+/// implicit derivatives that runs under a lane guard (EXEC narrower than the lanes that reach
+/// it) is made inside a branch on that guard, its results joined with the old register values
+/// (`lower::Lower::branched_load`), instead of being made in every lane and selected after:
+/// lanes the console masks off fetch nothing, and a wave none of whose lanes run it skips it.
+/// The same values reach every register. Part of the translation: the shader cache keys on it
+/// through `VICTORY_SHADER_SWITCHES`.
+pub(crate) fn branch_loads() -> bool {
+    #[cfg(test)]
+    if let Some(on) = lower::TEST_BRANCH_LOADS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_SHADER_BRANCH_LOADS").is_ok_and(|v| v.trim() == "1"))
+}
+
 fn mem_level() -> u32 {
     static LEVEL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *LEVEL.get_or_init(|| std::env::var("VICTORY_SHADER_MEM").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))

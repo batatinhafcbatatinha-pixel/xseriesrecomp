@@ -5924,8 +5924,10 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // A view the title placed, in another format, in the memory of
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
-            // `VICTORY_RESIDENCY=1`: of a format the host views that texture
-            // in, the slot is a view of that texture itself
+            // `VICTORY_RESIDENCY=1` or `VICTORY_ALIAS_VIEW=1`: of a format
+            // the host views that texture in (`VICTORY_ALIAS_VIEW=1`: any
+            // 32-bit one of a texture only shaders write, made castable),
+            // the slot is a view of that texture itself
             // (`crate::usage::shared`): it is what the list reads, no copy.
             let view_format = match view {
                 View::Shader(_, Some(desc)) => Some(crate::resource::pc_format(desc[0])),
