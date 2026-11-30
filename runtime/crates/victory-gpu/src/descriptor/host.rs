@@ -5185,11 +5185,6 @@ fn shared_srv(
 ) -> Option<ID3D12Resource> {
     let (source, format) = crate::usage::shared(resource, desc.map(|d| crate::resource::pc_format(d[0])))?;
     let texture = crate::resource::host_resource(source.get())?.clone();
-    // SAFETY: a live resource.
-    let own = unsafe { texture.GetDesc() };
-    if own.Flags.0 & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 != 0 {
-        return None;
-    }
     let mut view = desc.map(srv_desc);
     if let Some(view) = &mut view {
         view.Format = DXGI_FORMAT(format as i32);
@@ -5317,9 +5312,10 @@ fn make_twinned(
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
-            // `VICTORY_RESIDENCY=1`: a view placed in the memory of a texture
-            // the host writes, in a format the host views that texture in,
-            // is a view of that texture (`crate::usage::shared`).
+            // `VICTORY_RESIDENCY=1` or `VICTORY_ALIAS_VIEW=1`: a view placed
+            // in the memory of a texture the host writes, in a format the
+            // host views that texture in, is a view of that texture
+            // (`crate::usage::shared`).
             if let Some(texture) = shared_srv(device, resource, desc.as_ref(), at) {
                 return Some(Some(texture));
             }
