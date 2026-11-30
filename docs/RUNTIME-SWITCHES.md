@@ -249,6 +249,9 @@ Diagnostics of the translator, offline tools and tests: `VICTORY_ONLY`, `XSR_HAS
 | `XSR_VICTORY_DIAG` | off | `1`: `build.py victory` builds the diagnostics profile into `build/victory/victory.exe`. | `build.py` `build_victory` |
 | `XSR_VICTORY_TABLES` | `<deps>/victory/` | The data file the runtime build embeds (see `SOURCES.md`). | `build.py` `build_victory` |
 | `XSR_INPUT_DIR` | `D:\xseries\input` or `.local/input` | Folder of pad recordings. | `tools/padtape.py` `folder` |
+| `XSR_INPUT` | unset (`tools/xsport` sets `all` by default) | `all` or `1`: controllers through SDL3 and the keyboard-and-mouse pad from `xsr_host.dll`; `pads`: the controllers only; `kbm`: the keyboard and mouse only (XInput and HID pads as without it). Unset or other: the runtime's own XInput, HID and keyboard pad. Without the DLL, the same with a log line. | runtime `victory-hle/src/modules/gameinput.rs` `port::mode`; `host/xsr_host.c` `xsr_input_start` |
+| `XSR_HOST_DLL` | `xsr_host.dll` beside `victory.exe` | Where the runtime loads the host DLL from. | runtime `victory-hle/src/port_host.rs` `dll_path` |
+| `PORT_INPUT_GAME_DIR` | the DLL's folder | Folder of the game's `input.ini` (the launcher's Controllers page: `[input]`, `[audio]`, `[asio]`); `tools/xsport` sets the port folder. | `host/xsr_host.c`, `port_input.c` |
 | `XSR_WINE`, `XSR_PORT_INSTALLER` | | Wine path (non-Windows); port-installer folder. | `xsr/src/paths.rs`, `xsr/src/doctor.rs`; `build.py` |
 
 The launcher's settings become `XSR_VICTORY_ARGS` (`tools/xsport/xsport.py` `settings_env`); a port's `env.txt`
@@ -274,6 +277,7 @@ without the launcher; tables `FRAME_CAP`, `OVERLAY`, `SWITCHES` in `xsport.py`):
 | `overlay` 0 / 2 (1, the frames-a-second line, is the default) | `VICTORY_FPS_LINE=0` / `VICTORY_PANEL=1` |
 | `fullscreen` 1 | `VICTORY_FULLSCREEN=1` |
 | `mouse_capture` 1 | `VICTORY_MOUSE_CAPTURE=1` |
+| `input` 2 (default) / 1 / 3 / 0 | `XSR_INPUT=all` / `pads` / `kbm` / unset (`input_env`, with `PORT_INPUT_GAME_DIR=<port>`); `xsr_host.dll`, `SDL3.dll` and `gamecontrollerdb.txt` are copied from `build/host` beside `victory.exe` at each start (`stage_host`) |
 
 <!-- xseriesrecomp: indirect compute experiments. -->
 ### Indirect compute counts and guard

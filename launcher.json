@@ -174,6 +174,37 @@
       "en": "Controls",
       "items": [
         {
+          "key": "input",
+          "pt": "Entrada",
+          "en": "Input",
+          "default": 2,
+          "restart": true,
+          "help_pt": "Todos os controles lê qualquer controle que o SDL conhece (Xbox, DualShock, DualSense, Switch, genéricos, volantes) como um controle de Xbox, com as zonas mortas, sensibilidade e remapeamento da página Controles. Teclado e mouse viram um controle: WASD anda, mouse olha, botões do mouse são os gatilhos, F10 solta o mouse; as teclas mudam em input.ini (kbm_...); com ele, Prender o mouse fica sem efeito na câmera. XInput do Windows deixa o runtime ler o controle de Xbox e os controles de PlayStation direto, e o teclado como o controle fixo dele (WASD, IJKL, Enter, Esc).",
+          "help_en": "Every controller reads any controller SDL knows (Xbox, DualShock, DualSense, Switch, generic pads, wheels) as an Xbox pad, with the dead zones, sensitivity and remapping of the Controllers page. Keyboard and mouse become a pad: WASD moves, the mouse looks, the mouse buttons are the triggers, F10 lets the mouse go; keys change in input.ini (kbm_...); with it, Mouse capture no longer moves the camera. Windows' own XInput lets the runtime read the Xbox pad and PlayStation pads itself, and the keyboard as its fixed pad (WASD, IJKL, Enter, Esc).",
+          "choices": [
+            {
+              "v": 2,
+              "pt": "Todos os controles + teclado e mouse",
+              "en": "Every controller + keyboard and mouse"
+            },
+            {
+              "v": 1,
+              "pt": "Todos os controles",
+              "en": "Every controller"
+            },
+            {
+              "v": 3,
+              "pt": "Só teclado e mouse",
+              "en": "Keyboard and mouse only"
+            },
+            {
+              "v": 0,
+              "pt": "XInput do Windows",
+              "en": "Windows' own XInput"
+            }
+          ]
+        },
+        {
           "key": "mouse_capture",
           "pt": "Prender o mouse",
           "en": "Mouse capture",

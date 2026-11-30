@@ -86,6 +86,7 @@ static const unsigned kButton[K_RIGHT + 1] = {
     PORT_BTN_LS, PORT_BTN_RS, PORT_BTN_UP, PORT_BTN_DOWN, PORT_BTN_LEFT, PORT_BTN_RIGHT};
 
 static int g_kbm, g_pads = 1, g_mouse_held = 1, g_started;
+static volatile LONG g_paused;   /* xsr_input_pause: the runtime's own menu has the keyboard */
 static volatile LONG g_dx, g_dy;
 static float g_rx, g_ry;
 static LARGE_INTEGER g_last, g_freq;
@@ -220,7 +221,7 @@ static void kbm_to_pad(XsrPad *p, const int *keys, long dx, long dy, float dt_ms
 static void read_kbm(XsrPad *p, float dt_ms)
 {
     static int release_was, clipped;
-    HWND w = front_window();
+    HWND w = g_paused ? NULL : front_window();
     LONG dx = InterlockedExchange(&g_dx, 0), dy = InterlockedExchange(&g_dy, 0);
     int release = w && down(K_RELEASE), held, keys[K_COUNT];
     if (release && !release_was)
@@ -266,26 +267,29 @@ API void xsr_input_simulate(const char *held_names, long dx, long dy, float dt_m
     *out = p;
 }
 
-/* dir: the folder with SDL3.dll and gamecontrollerdb.txt (and the game's input.ini). XSR_INPUT=pads|kbm|all
- * chooses what is read. Returns 1 when something will be. */
+/* dir: the folder with SDL3.dll and gamecontrollerdb.txt. The game's input.ini is in PORT_INPUT_GAME_DIR (the
+ * launcher's port folder), else in dir. XSR_INPUT=pads|kbm|all (1: all) chooses what is read. Returns 1 when
+ * something will be. */
 API int xsr_input_start(const char *dir)
 {
     char path[MAX_PATH * 2], mode[32] = "all";
-    const char *appdata = getenv("APPDATA"), *m = getenv("XSR_INPUT");
+    const char *appdata = getenv("APPDATA"), *m = getenv("XSR_INPUT"), *game = getenv("PORT_INPUT_GAME_DIR");
     if (g_started)
         return g_pads || g_kbm;
     g_started = 1;
-    if (m && *m) snprintf(mode, sizeof mode, "%s", m);
+    if (!game || !*game)
+        game = dir;
+    if (m && *m && strcmp(m, "1")) snprintf(mode, sizeof mode, "%s", m);
     g_pads = !strcmp(mode, "pads") || !strcmp(mode, "all");
     g_kbm = !strcmp(mode, "kbm") || !strcmp(mode, "all");
-    if (g_pads && !port_input_start(dir, dir))
+    if (g_pads && !port_input_start(dir, game))
         g_pads = 0;
     if (g_kbm) {
         if (appdata) {
             snprintf(path, sizeof path, "%s\\port-launcher\\input.ini", appdata);
             read_keys(path);
         }
-        snprintf(path, sizeof path, "%s\\input.ini", dir);
+        snprintf(path, sizeof path, "%s\\input.ini", game);
         read_keys(path);
         CloseHandle(CreateThread(NULL, 0, raw_thread, NULL, 0, NULL));
     }
@@ -326,4 +330,11 @@ API void xsr_input_rumble(float low, float high)
 {
     if (g_pads)
         port_input_rumble(0, low, high);
+}
+
+/* 1: the keyboard and mouse pad reads nothing and lets the mouse go (the runtime's own menu has the keyboard);
+ * 0: it reads again. Any thread. */
+API void xsr_input_pause(int paused)
+{
+    InterlockedExchange(&g_paused, paused ? 1 : 0);
 }
