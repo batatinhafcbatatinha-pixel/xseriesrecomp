@@ -265,6 +265,16 @@ out with a log line when they are missing):
 | `framegen` 1, `framegen_x` | `VICTORY_FRAMEGEN=1`, `VICTORY_FRAMEGEN_X=2..6`, `VICTORY_THIN=1`, `VICTORY_STREAMLINE_DIR=<framegen_dir>`; `VICTORY_MFG_UNLOCKER_DLL` when `MFGUnlocker.dll` or `version.dll` is in that folder |
 | `dlss5` 1 | no variable: ReShade (as `dxgi.dll`), the add-ons and shaders from `dlss5_dir` are copied beside `victory.exe` (`stage_dlss5`, listed in `dlss5-files.txt` there) and removed when off |
 
+Quick settings (launcher.json groups "Display" and "Controls"; each default sets nothing, so the runtime runs as
+without the launcher; tables `FRAME_CAP`, `OVERLAY`, `SWITCHES` in `xsport.py`):
+
+| Setting (ini key) | Variables |
+|---|---|
+| `frame_cap` 1 / 2 / 3 (60 / 120 / no cap; 0 the game's 30) | `VICTORY_FRAME_INTERVAL_MS=16.667` / `8.333` / `1` (the runtime's frame clock and the title's own rate patched to match) |
+| `overlay` 0 / 2 (1, the frames-a-second line, is the default) | `VICTORY_FPS_LINE=0` / `VICTORY_PANEL=1` |
+| `fullscreen` 1 | `VICTORY_FULLSCREEN=1` |
+| `mouse_capture` 1 | `VICTORY_MOUSE_CAPTURE=1` |
+
 <!-- xseriesrecomp: indirect compute experiments. -->
 ### Indirect compute counts and guard
 

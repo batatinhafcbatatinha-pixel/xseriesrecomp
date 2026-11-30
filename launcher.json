@@ -86,6 +86,117 @@
       ]
     },
     {
+      "pt": "Tela",
+      "en": "Display",
+      "items": [
+        {
+          "key": "frame_cap",
+          "pt": "Limite de quadros",
+          "en": "Frame rate cap",
+          "default": 0,
+          "restart": true,
+          "help_pt": "Quantos quadros por segundo o jogo desenha no máximo. Do jogo: o limite dele (30). 60 e 120 pedem esse ritmo ao jogo e ao relógio de quadros do runtime; Sem limite desenha o mais rápido que der.",
+          "help_en": "The most frames a second the game draws. The game's: its own cap (30). 60 and 120 ask the game and the runtime's frame clock for that rate; No cap draws as fast as it can.",
+          "choices": [
+            {
+              "v": 0,
+              "pt": "Do jogo (30)",
+              "en": "The game's (30)"
+            },
+            {
+              "v": 1,
+              "pt": "60",
+              "en": "60"
+            },
+            {
+              "v": 2,
+              "pt": "120",
+              "en": "120"
+            },
+            {
+              "v": 3,
+              "pt": "Sem limite",
+              "en": "No cap"
+            }
+          ]
+        },
+        {
+          "key": "overlay",
+          "pt": "Mostrador de desempenho",
+          "en": "Performance overlay",
+          "default": 1,
+          "restart": true,
+          "help_pt": "O que o runtime mostra sobre a imagem: a linha de quadros por segundo no alto, nada, ou o painel de números (F3 o mostra e esconde durante o jogo).",
+          "help_en": "What the runtime shows over the picture: the frames-a-second line at the top, nothing, or the stats panel (F3 shows and hides it while playing).",
+          "choices": [
+            {
+              "v": 1,
+              "pt": "Quadros por segundo",
+              "en": "Frames per second"
+            },
+            {
+              "v": 0,
+              "pt": "Nada",
+              "en": "Nothing"
+            },
+            {
+              "v": 2,
+              "pt": "Painel de números",
+              "en": "Stats panel"
+            }
+          ]
+        },
+        {
+          "key": "fullscreen",
+          "pt": "Tela cheia",
+          "en": "Fullscreen",
+          "default": 0,
+          "restart": true,
+          "help_pt": "Janela sem borda do tamanho da tela. Desligado: uma janela comum.",
+          "help_en": "A borderless window the size of the screen. Off: an ordinary window.",
+          "choices": [
+            {
+              "v": 0,
+              "pt": "Desligado",
+              "en": "Off"
+            },
+            {
+              "v": 1,
+              "pt": "Ligado",
+              "en": "On"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "pt": "Controles",
+      "en": "Controls",
+      "items": [
+        {
+          "key": "mouse_capture",
+          "pt": "Prender o mouse",
+          "en": "Mouse capture",
+          "default": 0,
+          "restart": true,
+          "help_pt": "Prende e esconde o ponteiro na janela do jogo e dá ao jogo o movimento do mouse. Desligado: o ponteiro fica livre.",
+          "help_en": "Keeps the pointer inside the game's window, hidden, and gives the game the mouse's movement. Off: the pointer stays free.",
+          "choices": [
+            {
+              "v": 0,
+              "pt": "Desligado",
+              "en": "Off"
+            },
+            {
+              "v": 1,
+              "pt": "Ligado",
+              "en": "On"
+            }
+          ]
+        }
+      ]
+    },
+    {
       "pt": "Ampliação",
       "en": "Upscaling",
       "items": [

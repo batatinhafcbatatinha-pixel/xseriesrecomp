@@ -44,6 +44,14 @@ DLSS5_FILES = ['ReShade64.dll|dxgi.dll', 'dlss5-feed.addon64']
 # A frame generation mod beside the Streamline files, loaded by the runtime (VICTORY_MFG_UNLOCKER_DLL).
 MFG_NAMES = ['MFGUnlocker.dll', 'version.dll']
 DLSS5_MARKER = 'dlss5-files.txt'
+# Quick settings (launcher.json "Display" and "Controls"); 0 or the item's default sets nothing (the runtime as it is).
+# "frame_cap": VICTORY_FRAME_INTERVAL_MS, our frame clock with the title's own rate patched to match
+# (victory-gpu frame.rs, victory-loader frame_rate.rs); 1 ms is the "no cap" of the runtime's F1 menu (1000 a second).
+FRAME_CAP = {0: None, 1: '16.667', 2: '8.333', 3: '1'}
+# "overlay": 1 (default) the frames-a-second line at the top; 0 none (VICTORY_FPS_LINE=0); 2 the stats panel (VICTORY_PANEL=1).
+OVERLAY = {0: {'VICTORY_FPS_LINE': '0'}, 1: {}, 2: {'VICTORY_PANEL': '1'}}
+# "fullscreen" and "mouse_capture": on is =1 (victory-hle lifecycle.rs reads exactly "1").
+SWITCHES = {'fullscreen': 'VICTORY_FULLSCREEN', 'mouse_capture': 'VICTORY_MOUSE_CAPTURE'}
 
 
 def log(text):
@@ -127,6 +135,14 @@ def settings_env(port, notes=None):
 
     if number(v, 'dlss5', 0) == 1 and not has_files(v.get('dlss5_dir', ''), DLSS5_FILES):
         notes.append('DLSS 5: ReShade and DLSS5-Feeder were not found (select their folder in the launcher); not used.')
+
+    cap = FRAME_CAP.get(number(v, 'frame_cap', 0))
+    if cap:
+        env['VICTORY_FRAME_INTERVAL_MS'] = cap
+    env.update(OVERLAY.get(number(v, 'overlay', 1), {}))
+    for key, var in SWITCHES.items():
+        if number(v, key, 0) == 1:
+            env[var] = '1'
     return env
 
 
