@@ -56,6 +56,8 @@ SWITCHES = {'fullscreen': 'VICTORY_FULLSCREEN', 'mouse_capture': 'VICTORY_MOUSE_
 # runtime's own XInput / HID pads and its keyboard pad (no XSR_INPUT). Default 2, as the launcher had before.
 INPUT = {0: None, 1: 'pads', 2: 'all', 3: 'kbm'}
 INPUT_DEFAULT = 2
+# "volume": percent, VICTORY_VOLUME when below 100 (victory-hle audio_out.rs: the mastering voice and WASAPI samples).
+VOLUMES = (100, 90, 80, 70, 60, 50, 40, 30, 20, 10, 0)
 # What goes beside victory.exe from build/host (build.py host): the DLL, SDL3 and the controller database.
 HOST_FILES = ['xsr_host.dll', 'SDL3.dll', 'gamecontrollerdb.txt', 'SDL3-LICENSE.txt']
 
@@ -149,6 +151,9 @@ def settings_env(port, notes=None):
     for key, var in SWITCHES.items():
         if number(v, key, 0) == 1:
             env[var] = '1'
+    volume = number(v, 'volume', 100)
+    if volume in VOLUMES and volume < 100:
+        env['VICTORY_VOLUME'] = str(volume)
     return env
 
 

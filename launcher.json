@@ -228,6 +228,78 @@
       ]
     },
     {
+      "pt": "Som",
+      "en": "Sound",
+      "items": [
+        {
+          "key": "volume",
+          "pt": "Volume",
+          "en": "Volume",
+          "default": 100,
+          "restart": true,
+          "help_pt": "O volume do jogo, sobre o do Windows (0: mudo). A saída de som é a escolhida na página Controles (Áudio); uma interface de áudio ASIO também é escolhida lá.",
+          "help_en": "The game's volume, on top of Windows' own (0: muted). The sound output is the one chosen on the Controllers page (Audio); an ASIO audio interface is chosen there too.",
+          "choices": [
+            {
+              "v": 100,
+              "pt": "100%",
+              "en": "100%"
+            },
+            {
+              "v": 90,
+              "pt": "90%",
+              "en": "90%"
+            },
+            {
+              "v": 80,
+              "pt": "80%",
+              "en": "80%"
+            },
+            {
+              "v": 70,
+              "pt": "70%",
+              "en": "70%"
+            },
+            {
+              "v": 60,
+              "pt": "60%",
+              "en": "60%"
+            },
+            {
+              "v": 50,
+              "pt": "50%",
+              "en": "50%"
+            },
+            {
+              "v": 40,
+              "pt": "40%",
+              "en": "40%"
+            },
+            {
+              "v": 30,
+              "pt": "30%",
+              "en": "30%"
+            },
+            {
+              "v": 20,
+              "pt": "20%",
+              "en": "20%"
+            },
+            {
+              "v": 10,
+              "pt": "10%",
+              "en": "10%"
+            },
+            {
+              "v": 0,
+              "pt": "Mudo",
+              "en": "Muted"
+            }
+          ]
+        }
+      ]
+    },
+    {
       "pt": "Ampliação",
       "en": "Upscaling",
       "items": [

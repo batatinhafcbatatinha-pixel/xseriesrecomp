@@ -1,4 +1,4 @@
-"""The launcher's quick settings (frame cap, overlay, fullscreen, mouse capture) as tools/xsport turns them into the
+"""The launcher's quick settings (frame cap, overlay, fullscreen, mouse capture, volume) as tools/xsport turns them into the
 runtime's variables. No game: only the variables are checked.
 
     python -m pytest tests/test_xsport_quick.py      (or: python tests/test_xsport_quick.py)
@@ -30,8 +30,8 @@ def items():
 def test_defaults_are_todays_runtime():
     # Every item at its launcher default sets nothing: the runtime behaves as without the launcher.
     defaults = {key: item['default'] for key, item in items().items()
-                if key in ('frame_cap', 'overlay', 'fullscreen', 'mouse_capture')}
-    assert len(defaults) == 4
+                if key in ('frame_cap', 'overlay', 'fullscreen', 'mouse_capture', 'volume')}
+    assert len(defaults) == 5
     assert env_for(defaults) == {}
     assert env_for({}) == {}
 
@@ -56,11 +56,19 @@ def test_switches():
     assert env_for({'fullscreen': 0, 'mouse_capture': 0}) == {}
 
 
+def test_volume():
+    assert env_for({'volume': 100}) == {}
+    assert env_for({'volume': 50}) == {'VICTORY_VOLUME': '50'}
+    assert env_for({'volume': 0}) == {'VICTORY_VOLUME': '0'}, 'muted'
+    assert env_for({'volume': 55}) == {}, 'a value the launcher does not offer is full volume'
+
+
 def test_launcher_json_agrees_with_xsport():
     it = items()
     values = lambda key: sorted(c['v'] for c in it[key]['choices'])  # noqa: E731
     assert values('frame_cap') == sorted(xsport.FRAME_CAP)
     assert values('overlay') == sorted(xsport.OVERLAY)
+    assert values('volume') == sorted(xsport.VOLUMES) and it['volume']['default'] == 100
     for key in xsport.SWITCHES:
         assert values(key) == [0, 1]
     for item in it.values():

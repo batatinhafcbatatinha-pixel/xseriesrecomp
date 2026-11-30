@@ -90,8 +90,9 @@ then a stub. Add an API: write an `extern "system"` function named exactly like 
 | File | Owns | Change here when |
 |---|---|---|
 | `lib.rs`, `registry.rs` | `HleResolver`, `HleModule`/`HleExport`, `registry()` | adding a module kind |
-| `host.rs` | `HostPolicy`: which Windows DLLs pass through | a host DLL must (not) be reachable |
-| `port_host.rs` | `xsr_host.dll` loaded at run time (`XSR_HOST_DLL`, else beside `victory.exe`), never linked; `Host` holds each function as an `Option`, `XsrPad` its pad | binding a function of the host DLL |
+| `host.rs` | `HostPolicy`: which Windows DLLs pass through; `resolve` lets `audio_out::import` take the imports that open sound outputs | a host DLL must (not) be reachable |
+| `audio_out.rs` | The game's sound on the PC: `import` binds `CoCreateInstance`, `XAudio2Create`(`WithVersionInfo`) to ours when a device, a volume or ASIO is asked for; `hooks` patches one slot of the returned objects' tables in place and acts only on `TRACKED` objects (enumerator `GetDefaultAudioEndpoint` / `GetDevice`, device `Activate`, client `Initialize` / `GetService`, render client `GetBuffer` / `ReleaseBuffer`, `CreateMasteringVoice`, the mastering voice's `SetVolume` / `GetVolume`); `VICTORY_VOLUME` (`volume_from`, `scale`) | the device, the volume or the ASIO route of the title's sound |
+| `port_host.rs` | `xsr_host.dll` loaded at run time (`XSR_HOST_DLL`, else beside `victory.exe`), never linked; `Host` holds each function as an `Option` (input, `xsr_audio_output` / `xsr_audio_endpoint`), `XsrPad` its pad | binding a function of the host DLL |
 | `runtime.rs` | Process-wide state (`Title`: id, storage, saves); `use_console_timers` (timer resolution, efficiency mode: `VICTORY_EFFICIENCY_MODE`) | timers, per-title state |
 | `modules/mod.rs` | `all()`: the list of modules (`ffx` unless `VICTORY_FFX_TITLE=1`); declares the host upscaler interposer but leaves it unregistered | registering a module |
 | `modules/bink.rs` | Intro-video playback for the container format the title asks for | a video container or playback call is missing |
