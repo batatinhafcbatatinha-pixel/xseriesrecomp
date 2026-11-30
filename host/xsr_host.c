@@ -5,7 +5,7 @@
  * port-installer, built into one DLL the core loads at run time, plus what this console needs on top:
  *   - a keyboard and mouse read as one more Xbox pad (console titles only know a pad);
  *   - one call that gives the core the player's pad, whatever it came from.
- *   - the sound output chosen in the launcher, for the core's XAudio2 and WASAPI hooks.
+ *   - the sound output chosen in the launcher, for the core's XAudio2 and WASAPI hooks, and an ASIO interface.
  * The core loads it at run time from beside victory.exe (tools/xsport puts it there) and uses what the launcher's
  * settings ask for (XSR_INPUT, a chosen output); without the DLL the core reads input and plays sound its own way.
  *
@@ -340,6 +340,17 @@ API void xsr_input_rumble(float low, float high)
  * IMMDeviceEnumerator::GetDevice (NULL for the default or when it is not connected; uses COM on the calling thread). */
 API const char *xsr_audio_output(void) { return port_input_audio_output(NULL); }
 API const wchar_t *xsr_audio_endpoint(void) { return port_input_audio_endpoint(NULL, 0); }
+
+/* The ASIO interface of the launcher's [asio] section (port_input_asio_*): the runtime opens it, asks whether its
+ * output runs (PORT_ASIO_OUTPUT) and writes the game's final mix there in place of its usual device. The microphone
+ * and instrument inputs are not used by the runtime (no capture path). */
+API int xsr_asio_start(void) { return port_input_asio_start(NULL); }
+API int xsr_asio_has(int source) { return port_input_asio_has(source); }
+API int xsr_asio_write_s16(const int16_t *pcm, int frames, int channels, int rate)
+{
+    return port_input_asio_write_s16(pcm, frames, channels, rate);
+}
+API void xsr_asio_stop(void) { port_input_asio_stop(); }
 
 /* 1: the keyboard and mouse pad reads nothing and lets the mouse go (the runtime's own menu has the keyboard);
  * 0: it reads again. Any thread. */
