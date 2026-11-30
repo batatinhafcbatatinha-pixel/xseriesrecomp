@@ -65,6 +65,18 @@ def host_tests():
         check(hasattr(h, name), f'xsr_host.dll exports {name}')
     for f in ('SDL3.dll', 'gamecontrollerdb.txt'):
         check((dll.parent / f).is_file(), f'{f} is next to xsr_host.dll')
+    for name in ('xsr_audio_output', 'xsr_audio_endpoint'):
+        check(hasattr(h, name), f'xsr_host.dll exports {name}')
+    # The chosen output, from input.ini in PORT_INPUT_GAME_DIR (the DLL's C library reads its environment when it
+    # is loaded, so in a process of its own).
+    probe = ('import ctypes, sys; h = ctypes.CDLL(sys.argv[1]); h.xsr_audio_output.restype = ctypes.c_char_p; '
+             'h.xsr_audio_endpoint.restype = ctypes.c_void_p; '
+             'print(h.xsr_audio_output().decode(), h.xsr_audio_endpoint() is None, sep="|")')
+    with tempfile.TemporaryDirectory() as d:
+        (Path(d) / 'input.ini').write_text('[audio]\noutput = No Such Speakers (Test)\n', encoding='utf-8')
+        env = dict(__import__('os').environ, PORT_INPUT_GAME_DIR=d, APPDATA=d)
+        out = subprocess.run([sys.executable, '-c', probe, str(dll)], env=env, capture_output=True, text=True).stdout.strip()
+    check(out == 'No Such Speakers (Test)|True', f'audio: the chosen output is read, and one not connected has no endpoint ({out!r})')
 
 
 def env_of(settings):

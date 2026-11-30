@@ -5,8 +5,9 @@
  * port-installer, built into one DLL the core loads at run time, plus what this console needs on top:
  *   - a keyboard and mouse read as one more Xbox pad (console titles only know a pad);
  *   - one call that gives the core the player's pad, whatever it came from.
- * The core loads it only when the launcher's settings ask for it (XSR_SCALER, XSR_INPUT); without the DLL the core
- * presents and reads input its own way.
+ *   - the sound output chosen in the launcher, for the core's XAudio2 and WASAPI hooks.
+ * The core loads it at run time from beside victory.exe (tools/xsport puts it there) and uses what the launcher's
+ * settings ask for (XSR_INPUT, a chosen output); without the DLL the core reads input and plays sound its own way.
  *
  * Keyboard and mouse, default layout, each key changeable in input.ini ([input], kbm_<name> = <key>):
  *   W A S D left stick      mouse right stick       left button RT      right button LT
@@ -331,6 +332,14 @@ API void xsr_input_rumble(float low, float high)
     if (g_pads)
         port_input_rumble(0, low, high);
 }
+
+/* ------------------------------------------------------------------------------------------------------ sound */
+
+/* The output the player chose in the launcher ([audio] output= of input.ini in PORT_INPUT_GAME_DIR, over the global
+ * one): its name (UTF-8, "" for the system default) and its endpoint id for XAudio2's CreateMasteringVoice and
+ * IMMDeviceEnumerator::GetDevice (NULL for the default or when it is not connected; uses COM on the calling thread). */
+API const char *xsr_audio_output(void) { return port_input_audio_output(NULL); }
+API const wchar_t *xsr_audio_endpoint(void) { return port_input_audio_endpoint(NULL, 0); }
 
 /* 1: the keyboard and mouse pad reads nothing and lets the mouse go (the runtime's own menu has the keyboard);
  * 0: it reads again. Any thread. */
