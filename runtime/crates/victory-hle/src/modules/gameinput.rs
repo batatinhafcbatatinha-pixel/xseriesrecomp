@@ -206,6 +206,11 @@ trait Source: Send {
     fn keys(&mut self) -> Vec<KeyState>;
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
+    /// Whether the keyboard drives our stand-in pad (`FALLBACK_BUTTONS`):
+    /// not while the host DLL makes a pad of the keyboard and mouse itself.
+    fn keyboard_pad(&self) -> bool {
+        true
+    }
 }
 
 fn fallback(keys: &[KeyState]) -> PadState {
@@ -526,12 +531,12 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys, mouse) = {
+        let (pads, keys, mouse, keyboard_pad) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            (pads, source.keys(), source.mouse())
+            (pads, source.keys(), source.mouse(), source.keyboard_pad())
         };
-        let events = self.state().poll(&self.devices, self.one_pad, pads, keys, mouse);
+        let events = self.state().poll(&self.devices, self.one_pad, keyboard_pad, pads, keys, mouse);
         self.deliver(events);
     }
 
@@ -575,6 +580,7 @@ impl State {
         &mut self,
         devices: &[Device; DEVICES],
         one_pad: bool,
+        keyboard_pad: bool,
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
         mouse: Option<MouseState>,
@@ -582,8 +588,9 @@ impl State {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
+        let stand_in = if keyboard_pad { fallback(&keys) } else { PadState::default() };
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
+            let pad = pads.into_iter().flatten().fold(stand_in, merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
@@ -592,7 +599,7 @@ impl State {
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
+        let fallback = (!any_pad).then_some(Value::Pad(stand_in));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -646,7 +653,20 @@ impl State {
 
 #[cfg(windows)]
 fn host() -> Box<dyn Source> {
-    Box::new(host::Host::default())
+    let native: Box<dyn Source> = Box::new(host::Host::default());
+    let Some(mode) = port::mode(std::env::var("XSR_INPUT").ok().as_deref()) else {
+        return native;
+    };
+    match port::DllPads::start() {
+        Some(dll) => {
+            tracing::info!(pads = mode.pads, keyboard_and_mouse = mode.kbm, "input through the host DLL (XSR_INPUT)");
+            Box::new(port::Port::new(Box::new(dll), native, mode))
+        }
+        None => {
+            tracing::info!("XSR_INPUT: the host DLL's input did not start; XInput, HID pads and the keyboard pad as without it");
+            native
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -662,6 +682,215 @@ fn host() -> Box<dyn Source> {
         fn rumble(&mut self, _: usize, _: u16, _: u16) {}
     }
     Box::new(Nothing)
+}
+
+/// Input through the host DLL (`crate::port_host`, `XSR_INPUT`): every
+/// controller SDL3 knows, with the launcher's dead zones, sensitivity and
+/// remapping, and a keyboard-and-mouse pad, as the first pad. `XSR_INPUT`:
+/// `1` or `all` both, `pads` the controllers only, `kbm` the keyboard and
+/// mouse only (XInput and HID pads are then read as without the DLL);
+/// unset, `0` or anything else: no DLL, as before. Without the DLL, or when
+/// it reads nothing, the runtime's own path with a line in the log.
+mod port {
+    use super::*;
+
+    /// What the DLL is asked to read.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(super) struct Mode {
+        pub pads: bool,
+        pub kbm: bool,
+    }
+
+    pub(super) fn mode(var: Option<&str>) -> Option<Mode> {
+        let (pads, kbm) = match var?.trim().to_ascii_lowercase().as_str() {
+            "1" | "all" => (true, true),
+            "pads" => (true, false),
+            "kbm" => (false, true),
+            _ => return None,
+        };
+        Some(Mode { pads, kbm })
+    }
+
+    /// The DLL's side, or a fake in tests.
+    pub(super) trait Pads: Send {
+        /// The player's pad now; `None` when no pad is there.
+        fn poll(&mut self) -> Option<PadState>;
+        /// Motor speeds 0..1.
+        fn rumble(&mut self, low: f32, high: f32);
+        /// The keyboard and mouse pad stops reading (our F1 menu has the keyboard) or reads again.
+        fn pause(&mut self, paused: bool);
+    }
+
+    /// `PORT_BTN_*` of `port_input.h` and our bits.
+    const BUTTONS: [(u32, u32); 14] = [
+        (1 << 0, A),
+        (1 << 1, B),
+        (1 << 2, X),
+        (1 << 3, Y),
+        (1 << 4, LEFT_SHOULDER),
+        (1 << 5, RIGHT_SHOULDER),
+        (1 << 6, VIEW),
+        (1 << 7, MENU),
+        (1 << 8, LEFT_STICK),
+        (1 << 9, RIGHT_STICK),
+        (1 << 10, UP),
+        (1 << 11, DOWN),
+        (1 << 12, LEFT),
+        (1 << 13, RIGHT),
+    ];
+
+    /// The DLL's pad as ours: the same buttons by position, up positive.
+    pub(super) fn convert(p: &crate::port_host::XsrPad) -> Option<PadState> {
+        let clamp = |v: f32| if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
+        (p.connected != 0).then(|| PadState {
+            buttons: BUTTONS.iter().filter(|(theirs, _)| p.buttons & theirs != 0).fold(0, |all, (_, ours)| all | ours),
+            left_trigger: clamp(p.lt).max(0.0),
+            right_trigger: clamp(p.rt).max(0.0),
+            left_x: clamp(p.lx),
+            left_y: -clamp(p.ly),
+            right_x: clamp(p.rx),
+            right_y: -clamp(p.ry),
+        })
+    }
+
+    pub(super) struct Port {
+        dll: Box<dyn Pads>,
+        native: Box<dyn Source>,
+        mode: Mode,
+        paused: bool,
+    }
+
+    impl Port {
+        pub(super) fn new(dll: Box<dyn Pads>, native: Box<dyn Source>, mode: Mode) -> Port {
+            Port { dll, native, mode, paused: false }
+        }
+    }
+
+    /// Our F1 settings menu is open (it has the keyboard).
+    fn menu_open() -> bool {
+        #[cfg(windows)]
+        return victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(windows))]
+        false
+    }
+
+    impl Source for Port {
+        fn mouse(&mut self) -> Option<MouseState> {
+            // The mouse is the keyboard pad's right stick: not a device of its own too, or the camera moved twice.
+            if self.mode.kbm { None } else { self.native.mouse() }
+        }
+
+        fn pad(&mut self, slot: usize) -> Option<PadState> {
+            // SDL reads XInput and HID pads itself: with it, ours stay closed (two readers of one HID pad fight).
+            let native = if self.mode.pads { None } else { self.native.pad(slot) };
+            if slot != 0 {
+                return native;
+            }
+            let menu = self.mode.kbm && menu_open();
+            if menu != self.paused {
+                self.dll.pause(menu);
+                self.paused = menu;
+            }
+            match (native, self.dll.poll()) {
+                (Some(a), Some(b)) => Some(merged(a, b)),
+                (a, b) => a.or(b),
+            }
+        }
+
+        fn keys(&mut self) -> Vec<KeyState> {
+            self.native.keys()
+        }
+
+        fn rumble(&mut self, slot: usize, low: u16, high: u16) {
+            if slot == 0 {
+                self.dll.rumble(f32::from(low) / 65535.0, f32::from(high) / 65535.0);
+            }
+            if !self.mode.pads {
+                self.native.rumble(slot, low, high);
+            }
+        }
+
+        fn keyboard_pad(&self) -> bool {
+            !self.mode.kbm
+        }
+    }
+
+    /// The DLL's input on a thread of its own: SDL is started, updated and
+    /// read on that one thread; the hub's poll takes the latest pad.
+    #[cfg(windows)]
+    pub(super) struct DllPads {
+        host: &'static crate::port_host::Host,
+        latest: std::sync::Arc<Mutex<Option<PadState>>>,
+    }
+
+    #[cfg(windows)]
+    impl DllPads {
+        /// `None` when the DLL is not there or reads nothing.
+        pub(super) fn start() -> Option<DllPads> {
+            let host = crate::port_host::get()?;
+            let (Some(start), Some(poll)) = (host.input_start, host.input_poll) else {
+                tracing::info!("XSR_INPUT: this host DLL has no input functions");
+                return None;
+            };
+            let latest = std::sync::Arc::new(Mutex::new(None));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let shared = std::sync::Arc::clone(&latest);
+            let dir = host.dir.to_string_lossy().into_owned();
+            std::thread::Builder::new()
+                .name("victory-host-input".into())
+                .spawn(move || {
+                    let dir = std::ffi::CString::new(dir).unwrap_or_default();
+                    // SAFETY: a NUL-terminated folder; the DLL copies what it needs.
+                    let started = unsafe { start(dir.as_ptr().cast()) } != 0;
+                    let read = || {
+                        let mut pad = crate::port_host::XsrPad::default();
+                        // SAFETY: room for one pad.
+                        unsafe { poll(&mut pad) };
+                        *lock(&shared) = convert(&pad);
+                    };
+                    if started {
+                        read();
+                    }
+                    let _ = tx.send(started);
+                    if !started {
+                        return;
+                    }
+                    loop {
+                        std::thread::sleep(Duration::from_millis(4));
+                        read();
+                    }
+                })
+                .ok()?;
+            // SDL's start finds the pads plugged in; a few seconds at most.
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(true) => Some(DllPads { host, latest }),
+                Ok(false) => None,
+                Err(_) => {
+                    tracing::warn!("XSR_INPUT: the host DLL's input did not start within 5 s");
+                    None
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    impl Pads for DllPads {
+        fn poll(&mut self) -> Option<PadState> {
+            *lock(&self.latest)
+        }
+        fn rumble(&mut self, low: f32, high: f32) {
+            if let Some(rumble) = self.host.input_rumble {
+                // SAFETY: plain values; the DLL takes them from any thread.
+                unsafe { rumble(low, high) };
+            }
+        }
+        fn pause(&mut self, paused: bool) {
+            if let Some(pause) = self.host.input_pause {
+                // SAFETY: a flag; any thread.
+                unsafe { pause(i32::from(paused)) };
+            }
+        }
+    }
 }
 
 static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(host()));
@@ -2019,5 +2248,156 @@ mod tests {
         rumble(&hub.devices[FALLBACK], &[1.0; 4]);
         rumble(device, std::ptr::null());
         assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
+    }
+
+    #[derive(Default)]
+    struct FakeDll {
+        pad: Option<PadState>,
+        rumble: Vec<(f32, f32)>,
+        paused: Vec<bool>,
+    }
+
+    struct DllFake(Arc<Mutex<FakeDll>>);
+
+    impl port::Pads for DllFake {
+        fn poll(&mut self) -> Option<PadState> {
+            self.0.lock().unwrap().pad
+        }
+        fn rumble(&mut self, low: f32, high: f32) {
+            self.0.lock().unwrap().rumble.push((low, high));
+        }
+        fn pause(&mut self, paused: bool) {
+            self.0.lock().unwrap().paused.push(paused);
+        }
+    }
+
+    fn port_hub(mode: &str) -> (&'static Hub, Arc<Mutex<FakeHost>>, Arc<Mutex<FakeDll>>) {
+        let host = Arc::new(Mutex::new(FakeHost::default()));
+        let dll = Arc::new(Mutex::new(FakeDll::default()));
+        let source = port::Port::new(
+            Box::new(DllFake(Arc::clone(&dll))),
+            Box::new(Fake(Arc::clone(&host))),
+            port::mode(Some(mode)).unwrap(),
+        );
+        let hub = Hub::new(Box::new(source), true);
+        hub.poll();
+        (hub, host, dll)
+    }
+
+    fn one_pad_now(hub: &Hub) -> PadState {
+        match &hub.state().slots[FALLBACK].history.back().unwrap().value {
+            Value::Pad(p) => *p,
+            _ => unreachable!(),
+        }
+    }
+
+    /// With `XSR_HOST_DLL` naming a built `xsr_host.dll` and `XSR_INPUT=kbm`
+    /// (no SDL needed): the DLL's input starts on its thread and gives the
+    /// keyboard pad, centred while our window is not in front. Without them,
+    /// nothing to check.
+    #[cfg(windows)]
+    #[test]
+    fn host_dll_input_starts_and_reads_a_pad() {
+        if std::env::var_os("XSR_HOST_DLL").is_none() || std::env::var("XSR_INPUT").as_deref() != Ok("kbm") {
+            return;
+        }
+        let mut dll = port::DllPads::start().expect("the DLL's input starts");
+        use port::Pads;
+        assert_eq!(dll.poll(), Some(PadState::default()));
+        dll.pause(true);
+        dll.rumble(0.5, 0.5);
+        dll.pause(false);
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(dll.poll(), Some(PadState::default()));
+    }
+
+    #[test]
+    fn host_dll_modes() {
+        let m = |s| port::mode(Some(s)).map(|m| (m.pads, m.kbm));
+        assert_eq!(m("1"), Some((true, true)));
+        assert_eq!(m(" ALL "), Some((true, true)));
+        assert_eq!(m("pads"), Some((true, false)));
+        assert_eq!(m("kbm"), Some((false, true)));
+        for off in ["0", "", "off", "xinput"] {
+            assert_eq!(m(off), None, "{off:?}: the runtime's own input");
+        }
+        assert_eq!(port::mode(None), None);
+    }
+
+    #[test]
+    fn host_dll_pads_convert_by_position_with_up_positive() {
+        use crate::port_host::XsrPad;
+        assert_eq!(port::convert(&XsrPad::default()), None, "not connected");
+        let p = XsrPad {
+            connected: 1,
+            // A, Start, Back, LB, RS, D-pad left, and the digital triggers and Guide (no bit of ours).
+            buttons: 1 | 1 << 7 | 1 << 6 | 1 << 4 | 1 << 9 | 1 << 12 | 1 << 14 | 1 << 15 | 1 << 16,
+            lx: -1.0,
+            ly: -0.5,
+            rx: 0.25,
+            ry: 2.0,
+            lt: 1.0,
+            rt: f32::NAN,
+        };
+        let s = port::convert(&p).unwrap();
+        assert_eq!(s.buttons, A | MENU | VIEW | LEFT_SHOULDER | RIGHT_STICK | LEFT);
+        assert_eq!((s.left_x, s.left_y, s.right_x, s.right_y), (-1.0, 0.5, 0.25, -1.0));
+        assert_eq!((s.left_trigger, s.right_trigger), (1.0, 0.0));
+    }
+
+    #[test]
+    fn host_dll_pad_replaces_ours_and_the_keyboard_pad() {
+        let (hub, host, dll) = port_hub("all");
+        // Our XInput and HID pads are not read, and the keyboard's stand-in pad is the DLL's now.
+        host.lock().unwrap().pads[1] = Some(PadState { buttons: B, ..Default::default() });
+        host.lock().unwrap().keys = vec![key(b'D')];
+        dll.lock().unwrap().pad = Some(PadState { buttons: A, left_y: 1.0, ..Default::default() });
+        hub.poll();
+        let p = one_pad_now(hub);
+        assert_eq!((p.buttons, p.left_x, p.left_y), (A, 0.0, 1.0));
+        // Rumble goes to the DLL alone.
+        set_rumble(&hub.devices[FALLBACK], &[1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(dll.lock().unwrap().rumble, [(1.0, 0.0)]);
+        assert!(host.lock().unwrap().rumble.is_empty());
+        // The keyboard is still a device of its own; the mouse is the pad's stick, not a device.
+        host.lock().unwrap().mouse = Some(MouseState::default());
+        hub.poll();
+        assert!(!hub.state().slots[MOUSE].connected);
+        assert!(hub.state().slots[KEYBOARD].connected);
+    }
+
+    #[test]
+    fn host_dll_controllers_only_keep_the_keyboard_pad() {
+        let (hub, host, dll) = port_hub("pads");
+        host.lock().unwrap().keys = vec![key(b'D')];
+        host.lock().unwrap().pads[0] = Some(PadState { buttons: B, ..Default::default() });
+        dll.lock().unwrap().pad = Some(PadState { buttons: X, ..Default::default() });
+        hub.poll();
+        let p = one_pad_now(hub);
+        assert_eq!((p.buttons, p.left_x), (X, 1.0), "the DLL's pad and the keyboard's, not XInput's");
+        host.lock().unwrap().mouse = Some(MouseState::default());
+        hub.poll();
+        assert!(hub.state().slots[MOUSE].connected, "mouse capture still gives the title a mouse");
+    }
+
+    #[test]
+    fn host_dll_keyboard_only_keeps_our_pads() {
+        let (hub, host, dll) = port_hub("kbm");
+        host.lock().unwrap().keys = vec![key(b'D')];
+        host.lock().unwrap().pads[0] = Some(PadState { buttons: B, ..Default::default() });
+        dll.lock().unwrap().pad = Some(PadState { buttons: A, right_x: 0.5, ..Default::default() });
+        hub.poll();
+        let p = one_pad_now(hub);
+        assert_eq!((p.buttons, p.left_x, p.right_x), (A | B, 0.0, 0.5), "XInput's pad and the DLL's, no stand-in pad");
+        set_rumble(&hub.devices[FALLBACK], &[0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(dll.lock().unwrap().rumble, [(0.0, 1.0)]);
+        assert_eq!(host.lock().unwrap().rumble, [(0, 0, u16::MAX)]);
+        // Nothing plugged in, no keys: the one pad stays, centred.
+        dll.lock().unwrap().pad = None;
+        host.lock().unwrap().pads[0] = None;
+        host.lock().unwrap().keys.clear();
+        hub.poll();
+        assert_eq!(one_pad_now(hub), PadState::default());
+        assert!(dll.lock().unwrap().paused.is_empty(), "the F1 menu was never open");
     }
 }

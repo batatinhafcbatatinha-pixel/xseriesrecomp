@@ -79,6 +79,11 @@ impl HostPolicy {
             return None;
         }
         let address = imp::resolve(dll, symbol)?;
+        // The calls that open sound outputs, when a device or a volume is asked for.
+        let ours = crate::audio_out::import(dll, symbol, address);
+        if ours != address {
+            return Some(ours);
+        }
         // The title's copies of memory look where they write.
         #[cfg(windows)]
         if let ImportSymbol::Name { name, .. } = symbol {
