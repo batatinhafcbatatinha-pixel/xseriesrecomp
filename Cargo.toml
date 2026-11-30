@@ -1,0 +1,9 @@
+# Our own workspace: the front end. The runtime (runtime/) is its own workspace with its own pinned
+# toolchain and is built by build.py; xsr only borrows the PE parser in third_party/tombox-pe by path.
+[workspace]
+resolver = "2"
+members = ["xsr"]
+exclude = ["runtime", "third_party"]
+
+[profile.release]
+debug = 1

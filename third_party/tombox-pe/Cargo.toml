@@ -1,0 +1,13 @@
+[package]
+name = "tombox-pe"
+version = "0.1.0"
+edition = "2021"
+description = "Bounds-checked PE/COFF parser for Xbox Series X|S PE32+ executables. Zero dependencies."
+license = "GPL-3.0-or-later"
+
+[lib]
+name = "tombox_pe"
+path = "src/lib.rs"
+
+[dependencies]
+# Intentionally none: this parses untrusted input and must stay fully auditable.

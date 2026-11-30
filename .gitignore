@@ -1,0 +1,45 @@
+# Build outputs
+target*/
+/build/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.ilk
+*.obj
+__pycache__/
+*.pyc
+
+# Local files: settings, tools, title profiles, launcher ports
+/local/
+/.local/
+/titles/
+victory.toml
+victory-settings*.txt
+
+# Logs, captures, shader dumps
+*.log
+logs/
+captures/
+*.capture
+*.pix
+*.wpix
+shader-dump*/
+*.dxil
+*.dxbc
+*.spv
+
+# Game data never belongs here (docs/SOURCES.md)
+*.rpf
+*.xvd
+*.xvc
+*.msixvc
+*.pak
+/game/
+/games/
+/dump/
+/dumps/
+
+# The runtime's BCPack format tables are supplied at build time, never committed (docs/SOURCES.md)
+bcpack-tables.bin

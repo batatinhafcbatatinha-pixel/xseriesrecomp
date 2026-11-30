@@ -1,0 +1,116 @@
+{
+  "recomp": "xseriesrecomp (Xbox Series)",
+  "repo": "batatinhafcbatatinha-pixel/xseriesrecomp",
+  "branch": "main",
+  "games_dir": "games",
+  "setup": "tools/port-installer/setup/setup.ps1",
+  "tools_dir": ".local/tools",
+  "exe": "build/run/.xsr/plan.json",
+  "ini": "pc-settings.ini",
+  "section": "opcoes",
+  "ini_format": "plain",
+  "vulkan_dir": null,
+  "generic_label": "^[0-9A-Fa-f]{8}$",
+  "deps": {
+    "buildtools_gb": 7,
+    "python_gb": 0.1,
+    "tools": []
+  },
+  "linux": {
+    "packages": {
+      "apt": [
+        "gcc",
+        "mingw-w64",
+        "wine"
+      ],
+      "dnf": [
+        "gcc",
+        "mingw64-gcc",
+        "wine"
+      ],
+      "pacman": [
+        "gcc",
+        "mingw-w64-gcc",
+        "wine"
+      ],
+      "zypper": [
+        "gcc",
+        "mingw64-cross-gcc",
+        "wine"
+      ]
+    },
+    "deps": {
+      "buildtools_gb": 1.5,
+      "python_gb": 0.1,
+      "tools": []
+    }
+  },
+  "macos": {
+    "packages": {
+      "brew": [
+        "mingw-w64"
+      ]
+    },
+    "deps": {
+      "buildtools_gb": 2,
+      "python_gb": 0.1,
+      "tools": []
+    }
+  },
+  "groups": [
+    {
+      "pt": "Sistema",
+      "en": "System",
+      "items": [
+        {
+          "key": "console",
+          "pt": "Console",
+          "en": "Console",
+          "default": 0,
+          "restart": true,
+          "help_pt": "O modelo de console que o jogo vê. Series S usa menos memória e uma resolução interna menor; fica mais rápido e menos nítido. Outras opções do runtime (VICTORY_...) vão no env.txt da pasta do jogo.",
+          "help_en": "The console model the game sees. Series S uses less memory and a lower internal resolution; faster and softer. Other runtime options (VICTORY_...) go in the game folder's env.txt.",
+          "choices": [
+            {
+              "v": 0,
+              "pt": "Series X",
+              "en": "Series X"
+            },
+            {
+              "v": 1,
+              "pt": "Series S",
+              "en": "Series S"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "generic": {
+    "play": "Play.cmd",
+    "exe": "build/run/.xsr/plan.json",
+    "disk_gb": 3,
+    "download_gb": 0.5,
+    "minutes": "10-40",
+    "tools": [],
+    "buildtools": true,
+    "gb_per_job": 2,
+    "link_game": true,
+    "steps": [
+      {
+        "name": "Build the runtime and check the game (no game file is changed)",
+        "run": [
+          "{python}",
+          "../../../tools/xsport/xsport.py",
+          "build",
+          "--port",
+          "{root}"
+        ],
+        "done_if": "build/run/.xsr/plan.json"
+      }
+    ],
+    "play_cmd": "@echo off\r\nrem Starts this game (prepared by the launcher with tools/xsport).\r\npython \"%~dp0..\\..\\..\\tools\\xsport\\xsport.py\" play --port \"%~dp0.\"\r\nexit /b %errorlevel%\r\n",
+    "play_sh": "#!/usr/bin/env bash\n# Starts this game (prepared by the launcher with tools/xsport).\nhere=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\nexec \"${PYTHON:-python3}\" \"$here/../../../tools/xsport/xsport.py\" play --port \"$here\" \"$@\"\n",
+    "pc_menu": false
+  }
+}
