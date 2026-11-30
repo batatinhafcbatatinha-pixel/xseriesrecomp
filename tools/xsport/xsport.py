@@ -52,6 +52,12 @@ FRAME_CAP = {0: None, 1: '16.667', 2: '8.333', 3: '1'}
 OVERLAY = {0: {'VICTORY_FPS_LINE': '0'}, 1: {}, 2: {'VICTORY_PANEL': '1'}}
 # "fullscreen" and "mouse_capture": on is =1 (victory-hle lifecycle.rs reads exactly "1").
 SWITCHES = {'fullscreen': 'VICTORY_FULLSCREEN', 'mouse_capture': 'VICTORY_MOUSE_CAPTURE'}
+# "input": what the host DLL (build/host/xsr_host.dll, beside victory.exe at play) reads, as XSR_INPUT. 0: none, the
+# runtime's own XInput / HID pads and its keyboard pad (no XSR_INPUT). Default 2, as the launcher had before.
+INPUT = {0: None, 1: 'pads', 2: 'all', 3: 'kbm'}
+INPUT_DEFAULT = 2
+# What goes beside victory.exe from build/host (build.py host): the DLL, SDL3 and the controller database.
+HOST_FILES = ['xsr_host.dll', 'SDL3.dll', 'gamecontrollerdb.txt', 'SDL3-LICENSE.txt']
 
 
 def log(text):
@@ -144,6 +150,36 @@ def settings_env(port, notes=None):
         if number(v, key, 0) == 1:
             env[var] = '1'
     return env
+
+
+def input_env(port):
+    """The host DLL's variables: what it reads for controllers (launcher.json "input") and where the launcher's
+    Controllers page wrote input.ini ([input], [audio], [asio]): the port folder."""
+    env = {'PORT_INPUT_GAME_DIR': str(port)}
+    mode = INPUT.get(number(read_settings(port), 'input', INPUT_DEFAULT), INPUT[INPUT_DEFAULT])
+    if mode:
+        env['XSR_INPUT'] = mode
+    return env
+
+
+def host_dir():
+    return REPO / 'build' / 'host'
+
+
+def stage_host(folder, source=None):
+    """Copies the host DLL, SDL3 and the controller database beside the runtime (folder) when they were built and
+    differ from what is there. True when xsr_host.dll is there afterwards."""
+    source = host_dir() if source is None else source
+    for name in HOST_FILES:
+        src, dst = source / name, folder / name
+        if not src.is_file():
+            continue
+        try:
+            if not dst.is_file() or dst.stat().st_size != src.stat().st_size or dst.read_bytes() != src.read_bytes():
+                shutil.copy2(src, dst)
+        except OSError as e:
+            log(f'{name} could not be placed beside the runtime ({e}).')
+    return (folder / 'xsr_host.dll').is_file()
 
 
 def dlss5_source(port):
@@ -264,6 +300,11 @@ def ensure_built():
         code = subprocess.run([sys.executable, str(REPO / 'build.py'), *steps], cwd=REPO, env=cargo_env()).returncode
         if code != 0:
             raise SystemExit('The build failed (see the lines above).')
+    if WINDOWS and not (host_dir() / 'xsr_host.dll').is_file() and not os.environ.get('XSPORT_NO_RUNTIME_BUILD'):
+        # Controllers, the sound device and ASIO: the game runs without it, so a failed build only says so.
+        log('Building the host DLL (controllers and sound) ...')
+        if subprocess.run([sys.executable, str(REPO / 'build.py'), 'host'], cwd=REPO).returncode != 0:
+            log('The host DLL was not built: the runtime reads controllers and plays sound its own way.')
 
 
 def game_dir(port):
@@ -298,9 +339,12 @@ def play(port):
     env = dict(os.environ)
     notes = []
     env.update(settings_env(port, notes))
+    env.update(input_env(port))
     for line in notes:
         log(line)
     dlss5 = stage_dlss5(runtime_exe().parent, dlss5_source(port))
+    if not stage_host(runtime_exe().parent) and env.get('XSR_INPUT'):
+        log('Controllers: the host DLL is not built (python build.py host); the runtime reads them its own way.')
     if not WINDOWS:
         wine_env(env)
         if dlss5:
@@ -335,7 +379,7 @@ def main():
         return build(port)
     if args.command == 'env':
         notes = []
-        for key, value in sorted(settings_env(port, notes).items()):
+        for key, value in sorted({**settings_env(port, notes), **input_env(port)}.items()):
             print(f'{key}={value}')
         for line in notes:
             print(line, file=sys.stderr)

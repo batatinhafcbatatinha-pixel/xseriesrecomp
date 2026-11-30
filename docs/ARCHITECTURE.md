@@ -31,8 +31,9 @@ grows large). Nothing in the dump is changed.
 - **`xsr/` (front end).** Reads the dump without changing it, writes the plan and starts the runtime with the
   cache and data folders set. It never decrypts anything: titles must be dumps whose files are readable.
 - **`host/` (PC host DLL).** `xsr_host.dll`: Vulkan presentation (FSR 1.0, DLSS) and SDL3 controllers, built
-  from `host/xsr_host.c` and the `tools/port-installer` sources. The runtime does not load it yet; it is kept
-  for the presentation and input path the launcher shares with other ports.
+  from `host/xsr_host.c` and the `tools/port-installer` sources. The runtime loads it at run time when it is
+  beside `victory.exe` (`tools/xsport` puts it there with SDL3): controllers and the keyboard-and-mouse pad
+  (`XSR_INPUT`); without it the runtime reads XInput, HID pads and its own keyboard pad.
 - **`tools/xsport/` and `launcher.json`.** What the launcher (`tools/port-installer`) runs: build once, write
   the plan, start with the player's settings.
 

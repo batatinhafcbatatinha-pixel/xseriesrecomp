@@ -61,7 +61,7 @@ def host_tests():
     codes = {b'w': 0x57, b'7': 0x37, b'space': 0x20, b'f10': 0x79, b'mouse2': 0x02, b'none': 0, b'nonsense': -1}
     check(all(h.xsr_key_code(k) == v for k, v in codes.items()), 'kbm: key names')
     for name in ('xsr_gfx_open', 'xsr_gfx_present', 'xsr_gfx_close', 'xsr_gfx_info', 'xsr_input_start', 'xsr_input_poll',
-                 'xsr_input_rumble'):
+                 'xsr_input_rumble', 'xsr_input_pause'):
         check(hasattr(h, name), f'xsr_host.dll exports {name}')
     for f in ('SDL3.dll', 'gamecontrollerdb.txt'):
         check((dll.parent / f).is_file(), f'{f} is next to xsr_host.dll')
@@ -83,7 +83,8 @@ def settings_tests():
     check(all(i.get('pt') and i.get('en') and i.get('help_pt') and i.get('help_en') for i in items), 'launcher.json: both languages')
 
     e = env_of({})
-    check(e == {}, 'defaults: Series X, nothing set')
+    e.pop('PORT_INPUT_GAME_DIR', None)
+    check(e == {'XSR_INPUT': 'all'}, 'defaults: Series X, every controller and keyboard and mouse through the host DLL')
     e = env_of({'console': 1})
     check(e.get('XSR_VICTORY_ARGS') == '--console series-s', 'Series S is passed to the runtime')
     sys.path.insert(0, str(REPO / 'tools' / 'xsport'))
