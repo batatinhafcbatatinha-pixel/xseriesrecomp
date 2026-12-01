@@ -3309,7 +3309,7 @@ const CASTABLE: windows::core::GUID = windows::core::GUID::from_u128(0x6a1c_52e3
 
 /// Under `crate::usage::alias_view` on a host with relaxed format casting:
 /// a texture shaders write (unordered access; a target too, not depth; one
-/// sample) of a 32-bit texel format, made with the castable formats
+/// sample) of a one-channel 32-bit format, made with the castable formats
 /// `crate::usage::castable_formats` lists, so views the title places in its
 /// memory in another of them are views of it (no copy through a buffer).
 /// `None` (made as before) otherwise, or if the host refuses it.

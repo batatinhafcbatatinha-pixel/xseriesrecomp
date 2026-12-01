@@ -298,8 +298,8 @@ pub(crate) fn share_format(own: u32, view: u32, cast_fully_typed: bool, castable
 /// host writes, in another format (outside `VICTORY_RESIDENCY=1`'s sharing
 /// within a family); `1` makes such views views of that texture itself,
 /// within a family and, where the host has relaxed format casting
-/// (`RelaxedFormatCastingSupported`), across families too: textures
-/// shaders write (unordered access, also targets, not depth) of 32-bit texels are
+/// (`RelaxedFormatCastingSupported`), across families too: one-channel
+/// 32-bit textures shaders write (unordered access, also targets, not depth) are
 /// made with the list of fully typed 32-bit formats they may be viewed in
 /// ([`castable_formats`]; R32_UINT written by compute and read as
 /// R9G9B9E5). No copy, no buffer, the same bits read.
@@ -309,16 +309,22 @@ pub(crate) fn alias_view() -> bool {
 }
 
 /// The fully typed formats of 32-bit single texels a texture of format
-/// `own` (one of them) is made castable to under `VICTORY_ALIAS_VIEW=1`;
-/// empty for any other format. Depth, typeless, console-only and the
-/// XR-bias format are left out.
+/// `own` is made castable to under `VICTORY_ALIAS_VIEW=1`. Only one-channel
+/// 32-bit textures (R32_FLOAT, R32_UINT, R32_SINT) get them: shaders write
+/// those in place of packed formats they cannot store to (R9G9B9E5 read
+/// through a view of another format), and every alias copy measured was one
+/// (run 653: all R32_UINT read as R9G9B9E5). Any other format gets none: a
+/// castable list on every 32-bit target (colour targets included) cost
+/// memory (runs 659-668: +0.2 GB private, +0.1-0.2 GB on the card) for
+/// views that never come. Depth, typeless, console-only and the XR-bias
+/// format are never in the list.
 pub(crate) fn castable_formats(own: u32) -> Vec<u32> {
     use crate::resource::{element, family};
     let typed32 = |f: u32| {
         let typeless = family(f) == f && family(f + 1) == f;
         f <= 115 && element(f) == Some((4, 1)) && !typeless && !matches!(f, 40 | 45 | 46 | 47 | 89)
     };
-    if !typed32(own) {
+    if !matches!(own, 41..=43) {
         return Vec::new();
     }
     (1..=115).filter(|&f| typed32(f)).collect()
@@ -822,8 +828,11 @@ mod tests {
     fn a_castable_texture_shares_with_views_of_any_32_bit_format() {
         // R32_UINT made castable: viewed as R9G9B9E5, no copy.
         assert_eq!(share_format(42, 67, false, true), Some(67));
-        // R11G11B10_FLOAT (26) as R8G8B8A8_UNORM_SRGB (29).
-        assert_eq!(share_format(26, 29, false, true), Some(29));
+        // R32_FLOAT (41) as R8G8B8A8_UNORM_SRGB (29).
+        assert_eq!(share_format(41, 29, false, true), Some(29));
+        // Other 32-bit textures are not made castable: R11G11B10_FLOAT (26)
+        // as R8G8B8A8_UNORM_SRGB keeps the copy.
+        assert_eq!(share_format(26, 29, false, true), None);
         // Another texel width is never shared: R16G16B16A16_FLOAT (10).
         assert_eq!(share_format(42, 10, true, true), None);
         // Depth (40) is not in the list.
@@ -844,5 +853,11 @@ mod tests {
         assert!(castable_formats(40).is_empty());
         assert!(castable_formats(39).is_empty());
         assert!(castable_formats(71).is_empty());
+        // Only the one-channel 32-bit formats: colour targets get none.
+        assert_eq!(castable_formats(41), list);
+        assert_eq!(castable_formats(43), list);
+        for f in [24, 26, 28, 29, 67, 87] {
+            assert!(castable_formats(f).is_empty(), "{f}");
+        }
     }
 }
