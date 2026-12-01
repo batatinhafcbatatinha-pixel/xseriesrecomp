@@ -469,6 +469,9 @@ fn sweep() {
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
+    // (`VICTORY_RAM`: idle CPU sides, the line.)
+    crate::ram::idle::pass();
+    crate::ram::tick();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
     crate::budget::pass();
@@ -1647,7 +1650,7 @@ fn lazy_prelude() -> bool {
 pub(crate) fn allocator_trim() -> Option<u64> {
     static S: OnceLock<Option<u64>> = OnceLock::new();
     *S.get_or_init(|| {
-        std::env::var_os("VICTORY_ALLOCATOR_TRIM").is_some_and(|v| v == "1").then(|| {
+        crate::ram::trim("VICTORY_ALLOCATOR_TRIM").then(|| {
             std::env::var("VICTORY_ALLOCATOR_TRIM_S")
                 .ok()
                 .and_then(|v| v.trim().parse().ok())

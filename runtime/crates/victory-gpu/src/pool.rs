@@ -79,7 +79,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
 /// expected; allocation churn can delay uploads or expose allocation failure.
 fn trim_staging() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_STAGING_TRIM").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| crate::ram::trim("VICTORY_STAGING_TRIM"))
 }
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {

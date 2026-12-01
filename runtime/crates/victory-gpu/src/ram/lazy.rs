@@ -1,0 +1,328 @@
+//! `VICTORY_RAM_LAZY`: title memory committed on first touch.
+//!
+//! The title commits big arenas of its memory at once (run 679: 1,162,
+//! 1,277 and 194 MB, among others) and touches a part of them: 3,064 MB of
+//! its private memory were committed, 366 MB of it in physical memory. Every
+//! committed byte counts in the process's private bytes (the commit charge)
+//! whether or not it was ever touched. With this part on, a commit of title
+//! memory of [`LAZY_MIN`] or more (`XMemVirtualAlloc` with `MEM_COMMIT`, not
+//! a reservation of physical pages) is only reserved, and its range noted
+//! here with the protection asked for. The first access to a page of it
+//! faults; the handler ([`on_fault`]) commits the 64 KiB chunk around it
+//! (only its pages still reserved, so a guard elsewhere keeps its
+//! protection) and the access runs again: the title sees zeroed memory, as
+//! a fresh commit gives. Write watching works as before (the reservation
+//! carries it; a page committed later is watched like the rest).
+//!
+//! What would not fault: the kernel's writes into title memory (a read into
+//! a title buffer) fail on a reserved page instead. They go through
+//! `crate::watch::kernel_writing` (file reads, `fread`, the storage
+//! queue's reads), which commits the range first ([`commit`]). The title's
+//! `VirtualProtect` commits its range first, its `VirtualQuery` and
+//! `XMemVirtualQuery` report such pages committed ([`query_fix`]), and its
+//! frees forget the range ([`forget`]). Our own reads of title memory through
+//! the kernel's copy read zeros there, which is what the memory holds.
+//!
+//! Not with title memory opened in place (`VICTORY_INPLACE`, `VICTORY_PORT_*`,
+//! `VICTORY_ZERO_COPY`): a heap opened on an address needs it committed.
+//! What can go wrong: a system call other than those above that writes into
+//! a title buffer never touched fails (the title sees an error); one more
+//! fault per 64 KiB on first touch.
+
+use std::collections::BTreeMap;
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+/// Commits smaller than this are made as asked.
+pub const LAZY_MIN: usize = 1 << 20;
+
+/// What a fault commits at once (clipped to the range and to the pages
+/// still reserved).
+pub(crate) const CHUNK: usize = 64 << 10;
+
+/// The ranges, by start: (end, protection asked).
+static RANGES: RwLock<BTreeMap<usize, (usize, u32)>> = RwLock::new(BTreeMap::new());
+static ANY: AtomicBool = AtomicBool::new(false);
+
+/// Bytes noted lazily; bytes committed by touch, by kernel writes and calls;
+/// faults that committed.
+pub(crate) static BOOKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Whether title commits are lazy: the switch, and no title memory opened
+/// in place.
+pub(crate) fn on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = super::lazy_on();
+        let in_place = crate::zerocopy::level() > 0
+            || std::env::var_os("VICTORY_INPLACE").is_some_and(|v| v != "0")
+            || std::env::var_os("VICTORY_PORT_ALL").is_some_and(|v| v != "0");
+        if asked && in_place {
+            tracing::warn!("VICTORY_RAM_LAZY is off: title memory is opened in place");
+        }
+        asked && !in_place
+    })
+}
+
+/// The range of `ranges` holding `at`: (start, end, protection).
+fn holding(ranges: &BTreeMap<usize, (usize, u32)>, at: usize) -> Option<(usize, usize, u32)> {
+    ranges.range(..=at).next_back().filter(|(_, (end, _))| at < *end).map(|(&s, &(e, p))| (s, e, p))
+}
+
+/// The chunk a fault at `at` commits inside the range `[start, end)`.
+pub(crate) fn chunk(at: usize, start: usize, end: usize) -> (usize, usize) {
+    let lo = (at & !(CHUNK - 1)).max(start);
+    let hi = ((at & !(CHUNK - 1)) + CHUNK).min(end);
+    (lo, hi)
+}
+
+/// Notes `[at, at + len)` (page-aligned, reserved) as committed on touch
+/// with protection `protect`. Ranges it overlaps are replaced.
+pub fn reserved(at: usize, len: usize, protect: u32) {
+    if len == 0 {
+        return;
+    }
+    let end = at + len;
+    let mut ranges = RANGES.write().unwrap_or_else(|e| e.into_inner());
+    cut(&mut ranges, at, end);
+    ranges.insert(at, (end, protect));
+    ANY.store(true, Ordering::Release);
+    BOOKS[0].fetch_add(len as u64, Ordering::Relaxed);
+    install();
+}
+
+/// Takes `[from, to)` out of `ranges`, keeping what lies outside it.
+fn cut(ranges: &mut BTreeMap<usize, (usize, u32)>, from: usize, to: usize) {
+    let over: Vec<(usize, (usize, u32))> = ranges
+        .range(..to)
+        .filter(|&(&s, &(e, _))| e > from && s < to)
+        .map(|(&s, &v)| (s, v))
+        .collect();
+    for (s, (e, p)) in over {
+        ranges.remove(&s);
+        if s < from {
+            ranges.insert(s, (from, p));
+        }
+        if e > to {
+            ranges.insert(to, (e, p));
+        }
+    }
+}
+
+/// The title freed or decommitted `[at, at + len)`; `len` 0 (a release):
+/// the whole allocation at `at`.
+pub fn forget(at: usize, len: usize) {
+    if !ANY.load(Ordering::Acquire) {
+        return;
+    }
+    let end = if len == 0 { allocation_end(at) } else { at.saturating_add(len) };
+    let mut ranges = RANGES.write().unwrap_or_else(|e| e.into_inner());
+    cut(&mut ranges, at, end);
+}
+
+/// Where the allocation that begins at `at` ends.
+fn allocation_end(at: usize) -> usize {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let mut end = at;
+    loop {
+        // SAFETY: plain data filled in by the query.
+        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        if unsafe { VirtualQuery(end as *const _, &mut m, size_of_val(&m)) } == 0 || m.AllocationBase as usize != at {
+            return end.max(at + 1);
+        }
+        end = m.BaseAddress as usize + m.RegionSize;
+    }
+}
+
+/// Commits the pages of `[from, to)` that are still reserved, with
+/// `protect`; returns the bytes committed (None if a commit failed).
+fn commit_reserved(from: usize, to: usize, protect: u32) -> Option<usize> {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualAlloc, VirtualQuery};
+    let mut at = from;
+    let mut made = 0;
+    while at < to {
+        // SAFETY: plain data filled in by the query.
+        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        if unsafe { VirtualQuery(at as *const _, &mut m, size_of_val(&m)) } == 0 {
+            return None;
+        }
+        let run_end = (m.BaseAddress as usize + m.RegionSize).min(to);
+        if m.State == MEM_RESERVE {
+            // SAFETY: reserved pages of the title's own reservation.
+            if unsafe { VirtualAlloc(at as *const _, run_end - at, MEM_COMMIT, protect) }.is_null() {
+                return None;
+            }
+            made += run_end - at;
+        }
+        at = run_end;
+    }
+    Some(made)
+}
+
+/// Commits what of `[at, at + len)` lies in lazy ranges and is still
+/// reserved: before the kernel writes there, or the title changes its
+/// protection.
+pub fn commit(at: usize, len: usize) {
+    if !ANY.load(Ordering::Acquire) || len == 0 {
+        return;
+    }
+    let end = at.saturating_add(len);
+    let parts: Vec<(usize, usize, u32)> = {
+        let ranges = RANGES.read().unwrap_or_else(|e| e.into_inner());
+        ranges
+            .range(..end)
+            .filter(|(_, (e, _))| *e > at)
+            .map(|(&s, &(e, p))| (s.max(at), e.min(end), p))
+            .collect()
+    };
+    for (from, to, protect) in parts {
+        // (Whole pages.)
+        let from = from & !0xfff;
+        let to = to.next_multiple_of(0x1000);
+        if let Some(n) = commit_reserved(from, to, protect) {
+            BOOKS[1].fetch_add(n as u64, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The title's view of a region the host describes (`State`, `Protect`,
+/// `RegionSize` of a `MEMORY_BASIC_INFORMATION`): reserved pages of a lazy
+/// range are committed to the title, with the protection it asked for.
+/// Returns the fixed (state, protect, region size).
+pub fn query_fix(base: usize, state: u32, protect: u32, size: usize) -> (u32, u32, usize) {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE};
+    if !ANY.load(Ordering::Acquire) || state != MEM_RESERVE {
+        return (state, protect, size);
+    }
+    let ranges = RANGES.read().unwrap_or_else(|e| e.into_inner());
+    match holding(&ranges, base) {
+        Some((_, end, asked)) => (MEM_COMMIT, asked, size.min(end - base)),
+        None => (state, protect, size),
+    }
+}
+
+/// The vectored handler: an access violation on a reserved page of a lazy
+/// range commits its chunk and runs the access again.
+unsafe extern "system" fn on_fault(info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> i32 {
+    const CONTINUE_EXECUTION: i32 = -1;
+    const CONTINUE_SEARCH: i32 = 0;
+    const ACCESS_VIOLATION: i32 = 0xC000_0005_u32 as i32;
+    if !ANY.load(Ordering::Acquire) {
+        return CONTINUE_SEARCH;
+    }
+    // SAFETY: the system passes a valid record.
+    let record = unsafe { &*(*info).ExceptionRecord };
+    if record.ExceptionCode != ACCESS_VIOLATION || record.NumberParameters < 2 {
+        return CONTINUE_SEARCH;
+    }
+    let at = record.ExceptionInformation[1];
+    let found = {
+        let Ok(ranges) = RANGES.try_read() else { return CONTINUE_SEARCH };
+        holding(&ranges, at)
+    };
+    let Some((start, end, protect)) = found else { return CONTINUE_SEARCH };
+    let (lo, hi) = chunk(at, start, end);
+    match commit_reserved(lo & !0xfff, hi.next_multiple_of(0x1000), protect) {
+        Some(n) if n > 0 => {
+            BOOKS[1].fetch_add(n as u64, Ordering::Relaxed);
+            BOOKS[2].fetch_add(1, Ordering::Relaxed);
+            CONTINUE_EXECUTION
+        }
+        // Committed already (a guard's fault, or another thread's commit
+        // raced this one): the other handlers' business, or run it again.
+        Some(_) => {
+            if page_committed(at) && !page_guarded(at) {
+                CONTINUE_EXECUTION
+            } else {
+                CONTINUE_SEARCH
+            }
+        }
+        None => CONTINUE_SEARCH,
+    }
+}
+
+fn query(at: usize) -> Option<windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION> {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    // SAFETY: plain data filled in by the query.
+    let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    (unsafe { VirtualQuery(at as *const _, &mut m, size_of_val(&m)) } != 0).then_some(m)
+}
+
+fn page_committed(at: usize) -> bool {
+    query(at).is_some_and(|m| m.State == windows_sys::Win32::System::Memory::MEM_COMMIT)
+}
+
+/// Whether the page is protected against something (a guard of ours or the
+/// title's): its fault is not a commit race.
+fn page_guarded(at: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, PAGE_READWRITE};
+    query(at).is_none_or(|m| m.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE) == 0)
+}
+
+fn install() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        use windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
+        // SAFETY: a handler that only reads its record and commits pages.
+        unsafe { AddVectoredExceptionHandler(1, Some(on_fault)) };
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunks_stay_inside_their_range() {
+        assert_eq!(chunk(0x1_2345, 0x1_0000, 0x10_0000), (0x1_0000, 0x2_0000));
+        assert_eq!(chunk(0x1_2345, 0x1_1000, 0x1_8000), (0x1_1000, 0x1_8000));
+    }
+
+    #[test]
+    fn cut_keeps_what_lies_outside() {
+        let mut r = BTreeMap::new();
+        r.insert(0x1000, (0x9000, 4));
+        cut(&mut r, 0x3000, 0x5000);
+        assert_eq!(r.into_iter().collect::<Vec<_>>(), [(0x1000, (0x3000, 4)), (0x5000, (0x9000, 4))]);
+    }
+
+    /// A reservation noted lazily: a touch commits its chunk (zeroed), the
+    /// next chunk stays reserved; a query reports it committed; a kernel
+    /// write's range is committed first; a free forgets it.
+    #[test]
+    fn a_lazy_range_is_committed_on_touch_and_by_the_kernels_writes() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let len = 4 * CHUNK;
+        // SAFETY: a reservation of our own.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert_ne!(at, 0);
+        reserved(at, len, PAGE_READWRITE);
+        let before = BOOKS[1].load(Ordering::Relaxed);
+        // SAFETY: inside the lazy range: the fault commits it.
+        unsafe {
+            assert_eq!(((at + 100) as *const u8).read_volatile(), 0, "zeroed");
+            ((at + 200) as *mut u8).write_volatile(7);
+            assert_eq!(((at + 200) as *const u8).read_volatile(), 7);
+        }
+        assert!(page_committed(at));
+        assert!(!page_committed(at + CHUNK), "one chunk at a time");
+        assert!(BOOKS[1].load(Ordering::Relaxed) >= before + CHUNK as u64);
+        // Reported committed to the title.
+        let m = query(at + CHUNK).unwrap();
+        assert_eq!(m.State, MEM_RESERVE);
+        assert_eq!(query_fix(at + CHUNK, m.State, m.Protect, m.RegionSize), (MEM_COMMIT, PAGE_READWRITE, 3 * CHUNK));
+        // A kernel write's range.
+        commit(at + 2 * CHUNK + 10, 20);
+        assert!(page_committed(at + 2 * CHUNK) && !page_committed(at + 3 * CHUNK));
+        // Freed: forgotten.
+        forget(at, 0);
+        assert!(holding(&RANGES.read().unwrap(), at + 3 * CHUNK).is_none());
+        // SAFETY: our own reservation, whole.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+}

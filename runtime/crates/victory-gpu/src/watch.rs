@@ -4212,6 +4212,9 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    // (`VICTORY_RAM_LAZY`: the kernel's write would fail on a page not
+    // committed yet.)
+    crate::ram::lazy::commit(at, len);
     crate::adapt::release(at, len, crate::adapt::Who::Kernel);
     // As in [`writing`].
     if crate::host::gpu_owned::any() {

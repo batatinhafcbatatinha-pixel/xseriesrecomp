@@ -116,6 +116,20 @@ pub mod shader_cache;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]
+mod ram;
+/// `VICTORY_RAM_LAZY` (`ram::lazy`), for the title's memory calls: whether
+/// title commits of [`TITLE_LAZY_MIN`] or more are only reserved; the
+/// range then reserved; the title's frees; commits before the kernel writes
+/// or the title protects; the title's view of a reserved region.
+#[cfg(windows)]
+pub fn title_commit_lazily() -> bool {
+    ram::lazy::on()
+}
+#[cfg(windows)]
+pub const TITLE_LAZY_MIN: usize = ram::lazy::LAZY_MIN;
+#[cfg(windows)]
+pub use ram::lazy::{commit as title_lazy_commit, forget as title_lazy_forget, query_fix as title_lazy_query_fix, reserved as title_lazy_reserved};
+#[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
 mod tiles;
