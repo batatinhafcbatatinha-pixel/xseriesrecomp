@@ -206,6 +206,11 @@ struct Life {
     tier: AtomicU8,
     /// Frames it was bound in since `crate::usage` last took them.
     frames: AtomicU64,
+    /// With `crate::ram::idle`: when the CPU side was last needed (a
+    /// `crate::host::moment`; 0: never), and how often it was taken and
+    /// rebuilt.
+    cpu_used: AtomicU64,
+    cpu_returns: AtomicU8,
 }
 
 /// Whether the CPU's side of a copy that has two sides is ordinary process
@@ -241,8 +246,10 @@ pub(crate) fn plain_cpu_side() -> bool {
 /// and how many there are.
 pub(crate) static PLAIN_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Committed, zeroed process memory of `len` bytes, let go when dropped.
-struct Plain(*mut u8, u64, bool);
+/// Committed, zeroed process memory of `len` bytes, let go when dropped:
+/// where it is, its bytes, whether its pages are committed now, and whether
+/// they were decommitted while the copy lived (`crate::ram::idle`).
+struct Plain(*mut u8, u64, std::sync::atomic::AtomicBool, std::sync::atomic::AtomicBool);
 
 // SAFETY: plain memory with one owner; its users take turns as with a mapping.
 unsafe impl Send for Plain {}
@@ -250,20 +257,46 @@ unsafe impl Send for Plain {}
 unsafe impl Sync for Plain {}
 
 impl Plain {
-    /// Only for a retired owner with exclusive access; no pointer may be
-    /// read again. Retains the reservation so final Drop releases it once.
-    fn decommit(&mut self) -> bool {
-        if !self.2 { return true; }
+    /// Gives the pages back to the system, keeping the reservation so the
+    /// final drop releases it once. No pointer into it may be read until
+    /// [`Plain::recommit`]: the caller has the only use of it (a retired
+    /// owner, or a live copy whose `data` it took first, at the sweep).
+    fn decommit(&self) -> bool {
+        if !self.2.load(Ordering::Acquire) {
+            return true;
+        }
         use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
-        // SAFETY: the caller has exclusive access to this retired allocation.
+        // SAFETY: the caller has the only use of this allocation.
         if unsafe { VirtualFree(self.0.cast(), self.1.max(1) as usize, MEM_DECOMMIT) } == 0 {
             return false;
         }
-        self.2 = false;
+        self.2.store(false, Ordering::Release);
         PLAIN_BYTES[0].fetch_sub(self.1, Ordering::Relaxed);
         victory_core::memory_census::note_commit(2, self.1, false);
         crate::mem_census::DECOMMITTED.fetch_add(self.1, Ordering::Relaxed);
         true
+    }
+
+    /// Commits the pages [`Plain::decommit`] gave back again, zeroed, at the
+    /// same addresses.
+    fn recommit(&self) -> bool {
+        if self.2.load(Ordering::Acquire) {
+            return true;
+        }
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
+        // SAFETY: our own reservation, whole.
+        let at = unsafe { VirtualAlloc(self.0.cast(), self.1.max(1) as usize, MEM_COMMIT, PAGE_READWRITE) };
+        if at.is_null() {
+            return false;
+        }
+        self.2.store(true, Ordering::Release);
+        PLAIN_BYTES[0].fetch_add(self.1, Ordering::Relaxed);
+        victory_core::memory_census::note_commit(2, self.1, true);
+        true
+    }
+
+    fn committed(&self) -> bool {
+        self.2.load(Ordering::Acquire)
     }
 
     fn new(len: u64) -> Option<Plain> {
@@ -276,16 +309,18 @@ impl Plain {
         PLAIN_BYTES[0].fetch_add(len, Ordering::Relaxed);
         PLAIN_BYTES[1].fetch_add(1, Ordering::Relaxed);
         victory_core::memory_census::note_commit(2, len, true);
-        Some(Plain(at.cast(), len, true))
+        Some(Plain(at.cast(), len, true.into(), false.into()))
     }
 }
 
 impl Drop for Plain {
     fn drop(&mut self) {
         use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
-        if self.2 {
+        if self.committed() {
             PLAIN_BYTES[0].fetch_sub(self.1, Ordering::Relaxed);
             victory_core::memory_census::note_commit(2, self.1, false);
+        } else if self.3.load(Ordering::Relaxed) {
+            crate::ram::idle::back(self.1);
         }
         PLAIN_BYTES[1].fetch_sub(1, Ordering::Relaxed);
         // SAFETY: the allocation `new` made, whole.
@@ -343,7 +378,7 @@ fn plain_cell(plain: Option<Plain>) -> std::sync::OnceLock<Plain> {
 fn window_no_cpu() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        (std::env::var_os("VICTORY_WINDOW_NO_CPU").is_some_and(|v| v == "1") || crate::zerocopy::level() >= 2)
+        (crate::ram::named("VICTORY_WINDOW_NO_CPU", crate::ram::idle_on) || crate::zerocopy::level() >= 2)
             && crate::host::sends_own()
             && !crate::host::upcheck::on()
     })
@@ -369,7 +404,7 @@ fn window_no_cpu() -> bool {
 fn buffer_no_cpu() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        (std::env::var_os("VICTORY_BUFFER_NO_CPU").is_some_and(|v| v == "1") || crate::zerocopy::level() >= 2)
+        (crate::ram::named("VICTORY_BUFFER_NO_CPU", crate::ram::idle_on) || crate::zerocopy::level() >= 2)
             && crate::host::sends_own()
             && !crate::host::upcheck::on()
     })
@@ -385,7 +420,7 @@ fn buffer_no_cpu() -> bool {
 /// is freed with the copy later. The commit charge stays until then; the
 /// RAM is free now.
 fn cpu_discard() -> bool {
-    crate::asked_for!("VICTORY_CPU_DISCARD")
+    crate::asked_for!("VICTORY_CPU_DISCARD") || crate::ram::trim("VICTORY_CPU_DISCARD")
 }
 
 /// Bytes sent up from title memory without a CPU side, and the ranges, and
@@ -1988,7 +2023,7 @@ mod relay_tests {
 /// the ownership contract would fault; a card-side copy stays retired normally.
 fn cpu_decommit() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CPU_DECOMMIT").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| crate::ram::trim("VICTORY_CPU_DECOMMIT"))
 }
 
 /// `VICTORY_SNAPSHOT_CAP=1` limits unused snapshot storage to 128 MiB,
@@ -5486,6 +5521,25 @@ impl Shadow {
         if !self.cpu().is_null() {
             return true;
         }
+        card.life.cpu_used.store(crate::host::moment(), Ordering::Relaxed);
+        // Taken by `crate::ram::idle`: the same pages again, rebuilt from
+        // title memory.
+        if let Some(plain) = card.plain.get() {
+            let began = std::time::Instant::now();
+            if !plain.recommit() {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| tracing::warn!(len = self.len, "no memory to rebuild a CPU side asked for by a shader write; the write stays on the card"));
+                return false;
+            }
+            plain.3.store(false, Ordering::Relaxed);
+            crate::ram::idle::back(self.len);
+            crate::host::copy_mapped(plain.0, self.start as *const u8, self.len as usize, false);
+            self.data.store(plain.0, Ordering::Release);
+            card.life.cpu_returns.fetch_add(1, Ordering::Relaxed);
+            self.card_changed(0, self.len as usize);
+            crate::ram::rebuilt(self.len, began.elapsed().as_micros() as u64);
+            return true;
+        }
         let Some(plain) = Plain::new(self.len) else {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| tracing::warn!(len = self.len, "no memory for a CPU side asked for by a shader write; the write stays on the card"));
@@ -5509,10 +5563,74 @@ impl Shadow {
         }
     }
 
+    /// `VICTORY_RAM_IDLE` (`crate::ram::idle`), from the sweep with nothing
+    /// in the air: if the CPU side (ordinary memory) was not needed by
+    /// `rule` as of `now`, and nothing outstanding names it, the copy goes
+    /// back to having no CPU side and the pages are decommitted. Returns
+    /// the bytes given back. [`Shadow::give_cpu_side`] rebuilds the side
+    /// from title memory at the next declared write.
+    pub(crate) fn drop_idle_cpu_side(&self, now: u64, rule: crate::ram::idle::IdleRule) -> u64 {
+        fn empty<T>(lock: &Mutex<T>, empty: impl FnOnce(&T) -> bool) -> bool {
+            match lock.try_lock() {
+                Ok(held) => empty(&held),
+                Err(std::sync::TryLockError::Poisoned(e)) => empty(&e.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => false,
+            }
+        }
+        let Some(card) = &self.card else { return 0 };
+        let Some(plain) = card.plain.get() else { return 0 };
+        if self.place.is_some() || self.cpu_less() || !plain.committed() {
+            return 0;
+        }
+        if self.changes_only.load(Ordering::Relaxed) || self.wc.load(Ordering::Relaxed) == 2 {
+            return crate::ram::idle::kept(crate::ram::idle::Kept::MoreThanMirror);
+        }
+        let rule = rule.after(card.life.cpu_returns.load(Ordering::Relaxed));
+        if !crate::ram::idle::idle(card.life.cpu_used.load(Ordering::Relaxed), now, rule) {
+            return crate::ram::idle::kept(crate::ram::idle::Kept::Used);
+        }
+        // Nothing that reads or writes the side may be under way: the
+        // merges and landings take this shared.
+        use crate::ram::idle::Kept;
+        let Ok(_alone) = self.merging.try_write() else { return crate::ram::idle::kept(Kept::Busy) };
+        if !(empty(&self.pending, Vec::is_empty) && empty(&self.flights, |f| f.0.is_empty())) {
+            return crate::ram::idle::kept(Kept::Writing);
+        }
+        if !(empty(&self.before, Option::is_none) && empty(&card.dirty, Vec::is_empty)) {
+            return crate::ram::idle::kept(Kept::ToSend);
+        }
+        // Notes of what went up are for merges of fetches made before a
+        // send; with nothing in the air (the caller's word) and no range
+        // declared, none is to come for this copy. (Landings noted since
+        // the last refresh need no CPU side: without one a refresh reads
+        // title memory, which holds them.)
+        match card.sent.try_lock() {
+            Ok(mut sent) => sent.0.clear(),
+            Err(_) => return crate::ram::idle::kept(Kept::Busy),
+        }
+        let (start, len) = (self.start as usize, self.len as usize);
+        // Card bytes newer than title memory (held by the lazy landing,
+        // owned by the card) are merged through the CPU side: keep it.
+        if crate::host::lazy_land::held_over(start, len)
+            || crate::host::lazy_land::owes(self.id, start, len)
+            || crate::host::gpu_owned::any() && crate::host::gpu_owned::cut(self, &[(start, start + len)]).is_some()
+        {
+            return crate::ram::idle::kept(crate::ram::idle::Kept::CardAhead);
+        }
+        let at = self.data.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        if !plain.decommit() {
+            self.data.store(at, Ordering::Release);
+            return 0;
+        }
+        plain.3.store(true, Ordering::Relaxed);
+        crate::ram::idle::taken(self.len);
+        self.len
+    }
+
     /// Of a window or buffer let go: its CPU side's pages go back to the
     /// system now ([`cpu_discard`]).
     pub(crate) fn discard_cpu_side(&self) {
-        if let Some(plain) = self.card.as_ref().and_then(|c| c.plain.get()) {
+        if let Some(plain) = self.card.as_ref().and_then(|c| c.plain.get()).filter(|p| p.committed()) {
             use windows_sys::Win32::System::Memory::DiscardVirtualMemory;
             // SAFETY: the allocation `Plain::new` made, still owned by the
             // copy; its addresses stay valid.
@@ -5613,6 +5731,9 @@ impl Shadow {
         }
         if self.cpu_less() && !self.give_cpu_side() {
             return;
+        }
+        if let Some(card) = &self.card {
+            card.life.cpu_used.store(crate::host::moment(), Ordering::Relaxed);
         }
         let range = (address, address + len);
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -7815,6 +7936,83 @@ mod no_cpu_tests {
 }
 
 #[cfg(test)]
+mod ram_idle_tests {
+    use super::Shadow;
+    use crate::ram::idle::IdleRule;
+
+    /// `VICTORY_RAM_IDLE`: a CPU side decommitted at the sweep, title memory
+    /// written in part meanwhile (refreshed with no side, from title memory),
+    /// then a declared write over a part of it: the side comes back whole,
+    /// from title memory as it is now, and all of it goes up again.
+    #[test]
+    fn an_idle_side_is_decommitted_and_rebuilt_whole_on_a_partial_write() {
+        let mut title: Vec<u8> = (0..(256 << 10)).map(|i| (i * 13 + 5) as u8).collect();
+        let at = title.as_ptr() as usize;
+        let len = title.len();
+        let shadow = Shadow::unbacked(at as u64, std::ptr::null_mut(), len as u64, true);
+        assert!(shadow.give_cpu_side());
+        shadow.take_dirty();
+        let now = crate::host::moment() + (1 << 32);
+        let rule = IdleRule { ms: 0, frames: 0 };
+        let rebuilt = crate::ram::REBUILT[0].load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(shadow.drop_idle_cpu_side(now, rule), len as u64);
+        assert!(shadow.cpu_less(), "no CPU side: refreshes read title memory");
+        assert!(!shadow.card.as_ref().unwrap().plain.get().unwrap().committed(), "the pages went back");
+        assert_eq!(shadow.drop_idle_cpu_side(now, rule), 0, "once");
+        // The title writes part of it; a refresh with no side notes it to
+        // go up from title memory (a read of the decommitted pages would
+        // fault here).
+        title[8192..12288].fill(0xa5);
+        assert_eq!(shadow.take(at + 8192, at + 12288, true), 4096);
+        assert_eq!(shadow.take_dirty(), [(8192, 12288)]);
+        // A shader write declared over part of it: the side is rebuilt.
+        shadow.writing(at + 4096, 100);
+        assert!(!shadow.cpu_less());
+        // SAFETY: the copy's own memory, `len` bytes, committed again.
+        let held = unsafe { std::slice::from_raw_parts(shadow.cpu().cast_const(), len) };
+        assert!(held == &title[..], "rebuilt from title memory as it is now");
+        assert_eq!(shadow.take_dirty(), [(0, len)], "all of it goes up again");
+        assert!(crate::ram::REBUILT[0].load(std::sync::atomic::Ordering::Relaxed) > rebuilt);
+        // A range declared written keeps the side.
+        assert_eq!(shadow.drop_idle_cpu_side(now + (1 << 32), rule), 0);
+    }
+
+    /// Notes of an old send and landings noted since the last refresh do
+    /// not keep an idle side (with nothing in the air no merge is to come);
+    /// a range declared written does.
+    #[test]
+    fn old_send_notes_and_landings_do_not_keep_an_idle_side() {
+        let title: Vec<u8> = vec![9; 128 << 10];
+        let at = title.as_ptr() as usize;
+        let shadow = Shadow::unbacked(at as u64, std::ptr::null_mut(), title.len() as u64, true);
+        assert!(shadow.give_cpu_side());
+        shadow.take_dirty();
+        shadow.card.as_ref().unwrap().sent.lock().unwrap().note(3, vec![(0, 4096)]);
+        shadow.landing.store(true, std::sync::atomic::Ordering::Relaxed);
+        let now = crate::host::moment() + (1 << 32);
+        let rule = IdleRule { ms: 0, frames: 0 };
+        shadow.pending.lock().unwrap().push((at, at + 64));
+        assert_eq!(shadow.drop_idle_cpu_side(now, rule), 0, "declared written");
+        shadow.pending.lock().unwrap().clear();
+        assert_eq!(shadow.drop_idle_cpu_side(now, rule), title.len() as u64);
+        assert!(shadow.card.as_ref().unwrap().sent.lock().unwrap().0.is_empty());
+    }
+
+    /// A copy that changes only the dwords the title changed (found by
+    /// address) never gives its side up: what shaders wrote there lives on
+    /// the card only.
+    #[test]
+    fn a_side_that_holds_more_than_a_mirror_is_kept() {
+        let title: Vec<u8> = vec![3; 64 << 10];
+        let shadow = Shadow::unbacked(title.as_ptr() as u64, std::ptr::null_mut(), title.len() as u64, true);
+        assert!(shadow.give_cpu_side());
+        shadow.changes_only.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(shadow.drop_idle_cpu_side(crate::host::moment() + (1 << 32), IdleRule { ms: 0, frames: 0 }), 0);
+        assert!(!shadow.cpu_less());
+    }
+}
+
+#[cfg(test)]
 mod land_tests {
     use super::{Card, PIECE, Shadow};
     use std::sync::Mutex;
@@ -8912,7 +9110,26 @@ pub(crate) fn overlaps() -> [u64; 8] {
 fn window_unify() -> u8 {
     static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *LEVEL.get_or_init(|| {
-        std::env::var("VICTORY_WINDOW_UNIFY").ok().and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(0).min(3)
+        // (`VICTORY_RAM_WINDOWS` makes it 3 unless it is set, without
+        // unions: [`window_unions`].)
+        let unset = if crate::ram::windows_on() { 3 } else { 0 };
+        std::env::var("VICTORY_WINDOW_UNIFY").ok().and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(unset).min(3)
+    })
+}
+
+/// Whether an ask that crosses windows alive makes their union
+/// ([`window_unify`] 2 and up). Not with `VICTORY_RAM_WINDOWS` when
+/// `VICTORY_WINDOW_UNIFY` is unset (`crate::ram::windows_on`): a union is a
+/// new window beside those a slot or a list still holds, more memory (and
+/// card room) until they go; run 677 made 3,321, with 5,840 MB of the
+/// windows they held kept that way. Without unions an ask takes the window
+/// alive that holds it, or makes its own named window, and the sweep lets
+/// go of the windows another alive holds once nothing holds them: memory
+/// only goes down.
+fn window_unions() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        window_unify() >= 2 && !(crate::ram::windows_on() && std::env::var_os("VICTORY_WINDOW_UNIFY").is_none())
     })
 }
 
@@ -9204,7 +9421,7 @@ fn unified(address: u64, end: u64, name: (u64, u64), kind: Ask, note: &dyn Fn(&S
     let (lo, hi) = plan_region(name, address, end);
     let there: Vec<(u64, u64)> = overlapping(&map, lo, hi).map(|(key, _)| *key).collect();
     let unsized_ask = matches!(kind, Ask::Unsized);
-    let (span, over) = match plan(&there, name, address, end, unsized_ask, window_unify() >= 2) {
+    let (span, over) = match plan(&there, name, address, end, unsized_ask, window_unions()) {
         Plan::Take(span) => {
             let shadow = map.get(&span)?.clone();
             NAMES.write().unwrap_or_else(|e| e.into_inner()).insert(name, (span, Arc::downgrade(&shadow)));
@@ -9750,7 +9967,7 @@ mod memory_cap_tests {
         use windows_sys::Win32::System::Memory::*;
         let owner = Arc::new(Plain::new(8193).expect("plain allocation"));
         let weak = Arc::downgrade(&owner);
-        let mut plain = Arc::try_unwrap(owner).ok().expect("exclusive owner despite weak registry");
+        let plain = Arc::try_unwrap(owner).ok().expect("exclusive owner despite weak registry");
         assert!(weak.upgrade().is_none());
         let at = plain.0;
         // SAFETY: owned live allocation of at least 8193 bytes.
@@ -9761,7 +9978,7 @@ mod memory_cap_tests {
         // SAFETY: querying an address; no read of decommitted storage.
         assert_ne!(unsafe { VirtualQuery(at.cast(), &mut info, size_of_val(&info)) }, 0);
         assert_eq!(info.State, MEM_RESERVE);
-        assert!(!plain.2);
+        assert!(!plain.committed());
         drop(plain);
         assert_ne!(unsafe { VirtualQuery(at.cast(), &mut info, size_of_val(&info)) }, 0);
         assert_ne!(info.AllocationBase, at.cast(), "reservation released");

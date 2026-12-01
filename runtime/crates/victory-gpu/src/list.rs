@@ -336,7 +336,7 @@ pub(crate) static TRIMMED_LISTS: std::sync::atomic::AtomicU64 = std::sync::atomi
 fn pool_bound() -> Option<(usize, u64)> {
     static ON: std::sync::OnceLock<Option<(usize, u64)>> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_LIST_POOL_BOUND").is_some_and(|v| v == "1").then(|| {
+        crate::ram::trim("VICTORY_LIST_POOL_BOUND").then(|| {
             let mb = std::env::var("VICTORY_LIST_POOL_BOUND_MB")
                 .ok()
                 .and_then(|v| v.trim().parse::<u64>().ok())

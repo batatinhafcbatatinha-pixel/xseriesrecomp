@@ -149,9 +149,27 @@ pub extern "system" fn XMemVirtualAlloc(
             kind |= MEM_WRITE_WATCH;
         }
     }
+    // `VICTORY_RAM_LAZY` (`victory_gpu::title_commit_lazily`): a big commit
+    // is only reserved, and committed by pages as the title touches them.
+    // A commit inside a reservation the title made is then no call at all.
+    let mut lazy = !placeholder
+        && kind & MEM_COMMIT != 0
+        && size >= victory_gpu::TITLE_LAZY_MIN
+        && victory_gpu::title_commit_lazily();
+    let mut skipped = None;
+    if lazy {
+        if kind & MEM_RESERVE != 0 {
+            kind &= !MEM_COMMIT;
+        } else if reserved_at(base as usize) {
+            kind &= !MEM_COMMIT;
+            skipped = Some((base as usize & !0xfff) as *mut c_void);
+        } else {
+            lazy = false;
+        }
+    }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
+    let at = if let Some(at) = skipped { at } else { unsafe {
         VirtualAlloc2(
             GetCurrentProcess(),
             base,
@@ -165,7 +183,11 @@ pub extern "system" fn XMemVirtualAlloc(
             },
             constrained.into(),
         )
-    };
+    } };
+    if lazy && !at.is_null() {
+        let end = (if skipped.is_some() { base as usize } else { at as usize } + size).next_multiple_of(0x1000);
+        victory_gpu::title_lazy_reserved(at as usize, end - at as usize, protect);
+    }
     if at.is_null() {
         let error = std::io::Error::last_os_error();
         if kind & MEM_COMMIT != 0 {
@@ -255,6 +277,25 @@ pub struct BasicInformation {
 // all of it is GPU-reachable here (the title's BVH builder, the
 // only caller, wants graphics memory); remember the flags of
 // `XMemVirtualAlloc` regions if a title tells CPU-only memory apart.
+/// Whether `at` lies in memory reserved or committed (not free): a commit
+/// there is one inside a reservation.
+fn reserved_at(at: usize) -> bool {
+    use windows_sys::Win32::System::Memory::VirtualQuery;
+    // SAFETY: plain data filled in by the query.
+    let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    at != 0 && unsafe { VirtualQuery(at as *const c_void, &mut m, size_of_val(&m)) } != 0 && m.State != windows_sys::Win32::System::Memory::MEM_FREE
+}
+
+/// `VICTORY_RAM_LAZY`: reserved pages of a lazy commit are committed to the
+/// title.
+fn lazy_fix(m: &mut MEMORY_BASIC_INFORMATION) {
+    let (state, protect, size) = victory_gpu::title_lazy_query_fix(m.BaseAddress as usize, m.State, m.Protect, m.RegionSize);
+    m.State = state;
+    m.Protect = protect;
+    m.RegionSize = size;
+}
+
 pub extern "system" fn XMemVirtualQuery(
     process: HANDLE,
     address: *const c_void,
@@ -270,6 +311,7 @@ pub extern "system" fn XMemVirtualQuery(
             return 0;
         }
         let info = &mut *out;
+        lazy_fix(&mut info.host);
         info.flags = if info.host.State == MEM_COMMIT {
             GRAPHICS
         } else {
@@ -2872,6 +2914,9 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     // A lazy view there is a view to the title (whose calls on it then fail
     // as they did), not the placeholder the host has.
     materialize_for(address as usize, size, Touch::TitleCall);
+    if kind & (MEM_RELEASE | MEM_DECOMMIT) != 0 && kind & MEM_PRESERVE_PLACEHOLDER == 0 {
+        victory_gpu::title_lazy_forget(address as usize, size);
+    }
     // Splitting and joining placeholders changes nothing they show.
     if kind & MEM_PRESERVE_PLACEHOLDER != 0 {
         victory_gpu::title_memory_split(address as usize, size);
@@ -2897,13 +2942,20 @@ extern "system" fn title_virtual_query(address: *const c_void, out: *mut MEMORY_
     use windows_sys::Win32::System::Memory::VirtualQuery;
     materialize_for(address as usize, 1, Touch::TitleCall);
     // SAFETY: the title's own arguments.
-    unsafe { VirtualQuery(address, out, size) }
+    let n = unsafe { VirtualQuery(address, out, size) };
+    if n >= size_of::<MEMORY_BASIC_INFORMATION>() {
+        // SAFETY: filled in by the query.
+        lazy_fix(unsafe { &mut *out });
+    }
+    n
 }
 
 /// The title's own `VirtualProtect`, as [`title_virtual_query`].
 extern "system" fn title_virtual_protect(address: *const c_void, size: usize, protect: u32, old: *mut u32) -> BOOL {
     use windows_sys::Win32::System::Memory::VirtualProtect;
     materialize_for(address as usize, size, Touch::TitleCall);
+    // (`VICTORY_RAM_LAZY`: protecting reserved pages would fail.)
+    victory_gpu::title_lazy_commit(address as usize, size);
     // What the GPU side made read-only there is given back first.
     victory_gpu::title_memory_protecting(address as usize, size);
     // SAFETY: the title's own arguments.
@@ -2921,7 +2973,7 @@ pub(crate) fn module() -> HleModule {
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],
-        exports: soft.then_some(asks).into_iter().flatten().chain([
+        exports: (soft || victory_gpu::title_commit_lazily()).then_some(asks).into_iter().flatten().chain([
             crate::HleExport { name: "VirtualFree", address: title_virtual_free as *const () as usize },
             hle_export!(XMemAlloc),
             hle_export!(XMemFree),
