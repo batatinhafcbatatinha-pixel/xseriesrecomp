@@ -43,16 +43,20 @@ More detail: [docs/STRUCTURE.md](docs/STRUCTURE.md) (the tree), [docs/ARCHITECTU
 
 ## Measurements
 
-Last release, one PC (Ryzen 5 3600, 16 GB, RTX 3050 Laptop 8 GB)
+Branch `development` as it is here (its defaults on: adaptive memory, commit on first touch, shared texture
+views), measured on 2026-12-01: two runs of one test scene, no frame generation, one PC (Ryzen 5 3600, 16 GB,
+RTX 3050 Laptop 8 GB). `main` has its own table.
 
 | Measure | Value |
 |---|---|
-| Frame time | 110 ms |
-| FPS (no frame generation) | 9.1 |
+| Frame time | 120 ms (runs: 123, 118) |
+| FPS (no frame generation) | 8.3 |
 | CPU use | 72% |
-| GPU use | 97% |
-| RAM (process) | 15.8 GB |
-| VRAM | 6.5 GB |
+| GPU use | 88% |
+| RAM (process) | 14.4 GB (runs: 14.2, 14.6) |
+| VRAM | 6.5 GB (runs: 6.3, 6.7) |
+
+Frame time varies about 3 ms from run to run.
 
 ## Legal
 
