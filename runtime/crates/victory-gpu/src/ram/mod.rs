@@ -1,8 +1,7 @@
 //! Physical memory of the process and of the driver (`VICTORY_RAM`).
 //!
 //! RUNTIME SWITCH `VICTORY_RAM`: unset or `0` leaves every path as before.
-//! `1` turns on `VICTORY_RAM_LAZY` and `VICTORY_RAM_CENSUS` (each set to
-//! `0` keeps it off). The other parts turn on by their own switch only:
+//! `1` turns on `VICTORY_RAM_LAZY` (set to `0` keeps it off). The other parts turn on by their own switch only:
 //! measured alone and together (runs 680-686), none saved a measurable byte
 //! and together they added about 0.5 GB.
 //!
@@ -25,9 +24,11 @@
 //! - `VICTORY_RAM_LAZY` ([`lazy`]): title memory committed on first touch
 //!   (commits of 1 MiB and more): the commit charge of what the title
 //!   never touches goes.
-//! - `VICTORY_RAM_CENSUS` ([`census`]): a line every five seconds splitting
-//!   the private bytes by owner (a walk of the address space on a thread of
-//!   its own).
+//! - `VICTORY_RAM_CENSUS` ([`census`], its own switch only: a pass walks the
+//!   whole address space, about a second with 200 000 regions, and frames
+//!   stall behind it, so it is a measuring tool and no part of
+//!   `VICTORY_RAM`): a line every five seconds splitting the private bytes
+//!   by owner (on a thread of its own).
 //! - `VICTORY_RAM_TRIM`: the trims that already existed behind their own
 //!   switches: empty staging blocks (`VICTORY_STAGING_TRIM`), the pool of
 //!   reset lists and their scratch (`VICTORY_LIST_POOL_BOUND`), old command
@@ -81,10 +82,12 @@ pub(crate) fn lazy_on() -> bool {
     part("VICTORY_RAM_LAZY", &ON)
 }
 
-/// `VICTORY_RAM_CENSUS` ([`census`]): the private bytes by owner.
+/// `VICTORY_RAM_CENSUS` ([`census`]): the private bytes by owner. Its own
+/// variable only, never by `VICTORY_RAM` alone (each pass holds frames back
+/// for its whole walk).
 pub(crate) fn census_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    part("VICTORY_RAM_CENSUS", &ON)
+    alone("VICTORY_RAM_CENSUS", &ON)
 }
 
 /// `VICTORY_RAM_IDLE`: idle CPU sides are decommitted and rebuilt on demand.

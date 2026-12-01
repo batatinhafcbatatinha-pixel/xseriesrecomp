@@ -3430,6 +3430,8 @@ impl std::hash::Hasher for PageHash {
 
 /// What shaders wrote is about to go into title memory at `[at, at + len)`.
 pub(crate) fn landing(at: usize, len: usize) {
+    // (`VICTORY_RAM_LAZY`: the guarded put does not fault into the handler.)
+    crate::ram::lazy::commit(at, len);
     // The card's results go there: not made read-only by `VICTORY_ADAPTIVE`.
     crate::adapt::release(at, len, crate::adapt::Who::Card);
     {
@@ -4177,6 +4179,9 @@ fn ours_from(at: usize, len: usize) -> usize {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    // (`VICTORY_RAM_LAZY`: the kernel's write would fail on a page the title
+    // has not touched yet, and its copy's bytes were lost.)
+    crate::ram::lazy::commit(at, len);
     // Blocks read-only by `VICTORY_ADAPTIVE`: the kernel's write would fail.
     crate::adapt::release(at, len, crate::adapt::Who::Kernel);
     // A GPU-resident piece there comes down first: the kernel's write does
