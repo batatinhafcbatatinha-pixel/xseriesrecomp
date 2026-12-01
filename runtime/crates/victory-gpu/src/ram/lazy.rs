@@ -17,7 +17,10 @@
 //! What would not fault: the kernel's writes into title memory (a read into
 //! a title buffer) fail on a reserved page instead. They go through
 //! `crate::watch::kernel_writing` (file reads, `fread`, the storage
-//! queue's reads), which commits the range first ([`commit`]). The title's
+//! queue's reads), which commits the range first ([`commit`]); so do our
+//! own writes into title memory through the kernel or the guarded copy
+//! (`crate::watch::writing`, `crate::watch::landing`: a title's copy, a host
+//! copy's bytes, what shaders wrote). The title's
 //! `VirtualProtect` commits its range first, its `VirtualQuery` and
 //! `XMemVirtualQuery` report such pages committed ([`query_fix`]), and its
 //! frees forget the range ([`forget`]). Our own reads of title memory through
@@ -319,6 +322,10 @@ mod tests {
         // A kernel write's range.
         commit(at + 2 * CHUNK + 10, 20);
         assert!(page_committed(at + 2 * CHUNK) && !page_committed(at + 3 * CHUNK));
+        // Our own write through the kernel (a title's copy into a page it
+        // has not touched): committed first, where it failed before.
+        crate::watch::writing(at + 3 * CHUNK + 4096, 16);
+        assert!(page_committed(at + 3 * CHUNK + 4096));
         // Freed: forgotten.
         forget(at, 0);
         assert!(holding(&RANGES.read().unwrap(), at + 3 * CHUNK).is_none());
