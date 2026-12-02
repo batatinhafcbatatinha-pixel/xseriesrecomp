@@ -1,5 +1,8 @@
 # xseriesrecomp
 
+**English** | [Português (Brasil)](docs/README.pt-BR.md)
+
+
 Runs Xbox Series titles on a Windows PC from **your own dump** of the title. The runtime in `runtime/` loads the
 title's executable, answers the console's libraries itself and draws through Direct3D 12 on your graphics card.
 `xsr` is the front end that checks a dump and starts it; the PC host adds presentation and controller support.
