@@ -1,0 +1,65 @@
+{
+ "name": "vehicle",
+ "description": "Enter a vehicle (bind enter_vehicle), drive with throttle and steering, brake, leave. ~90 s.",
+ "steps": [
+  {
+   "wait": 2
+  },
+  {
+   "tap": "enter_vehicle",
+   "hold": 0.3
+  },
+  {
+   "wait": 4
+  },
+  {
+   "hold": 10,
+   "rt": 1.0
+  },
+  {
+   "sweep": 20,
+   "axis": "lx",
+   "amp": 0.7,
+   "period": 6.0,
+   "rt": 0.8
+  },
+  {
+   "hold": 6,
+   "rt": 1.0,
+   "lx": 0.3
+  },
+  {
+   "hold": 4,
+   "lt": 1.0
+  },
+  {
+   "sweep": 10,
+   "axis": "rx",
+   "amp": 1.0,
+   "period": 2.0,
+   "rt": 0.6
+  },
+  {
+   "hold": 8,
+   "rt": 1.0,
+   "buttons": [
+    "handbrake"
+   ],
+   "lx": 0.5
+  },
+  {
+   "hold": 4,
+   "lt": 1.0
+  },
+  {
+   "wait": 2
+  },
+  {
+   "tap": "enter_vehicle",
+   "hold": 0.3
+  },
+  {
+   "wait": 4
+  }
+ ]
+}

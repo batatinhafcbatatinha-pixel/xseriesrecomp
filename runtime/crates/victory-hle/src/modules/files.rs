@@ -270,6 +270,7 @@ pub extern "system" fn CreateFileW(
     template: Handle,
 ) -> Handle {
     let p = wide(path);
+    let flags = buffered_reads(p.ptr(), access, flags);
     host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
         access,
@@ -279,6 +280,42 @@ pub extern "system" fn CreateFileW(
         flags,
         template,
     )
+}
+
+/// `VICTORY_FILE_BUFFERED=1`: a file the title opens for reading only with
+/// `FILE_FLAG_NO_BUFFERING` is opened through the host's file cache instead,
+/// so its many small reads (4 KiB, one after another while it loads) are
+/// served from memory and the host's own read-ahead instead of one disk
+/// access each. Reading needs no alignment then; what the title gets is the
+/// same. With `VICTORY_READ_STATS=1` the flags of the files opened are noted.
+fn buffered_reads(path: *const u16, access: u32, flags: u32) -> u32 {
+    const NO_BUFFERING: u32 = 0x2000_0000;
+    const WRITE_THROUGH: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_WRITE_DATA: u32 = 0x2;
+    const FILE_APPEND_DATA: u32 = 0x4;
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("VICTORY_FILE_BUFFERED").is_ok_and(|v| v.trim() == "1"));
+    if std::env::var("VICTORY_READ_STATS").is_ok_and(|v| v.trim() == "1") {
+        static NOTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if NOTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+            // SAFETY: a NUL-terminated wide path the title passed.
+            let name = unsafe {
+                let mut n = 0;
+                while *path.add(n) != 0 {
+                    n += 1;
+                }
+                String::from_utf16_lossy(std::slice::from_raw_parts(path, n))
+            };
+            tracing::info!(path = %name, access = format_args!("{access:#x}"), flags = format_args!("{flags:#x}"), "CreateFileW of the title (VICTORY_READ_STATS)");
+        }
+    }
+    let writes = access & (GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA) != 0;
+    if *ON && !writes && flags & NO_BUFFERING != 0 {
+        flags & !(NO_BUFFERING | WRITE_THROUGH)
+    } else {
+        flags
+    }
 }
 
 pub extern "system" fn CreateFileA(
@@ -521,6 +558,168 @@ pub extern "C" fn _wfsopen(path: *const u16, mode: *const u16, share: i32) -> Fi
     )
 }
 
+/// `VICTORY_READ_STATS=1`: every 10 s, a line on the title's `ReadFile`
+/// calls (how many, bytes, time blocked in the call, sizes), to tell a load
+/// bound by the disk from one bound by small reads made one at a time.
+mod read_stats {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::{LazyLock, Mutex};
+    use std::time::{Duration, Instant};
+
+    /// Size classes: up to 4 KiB, 64 KiB, 1 MiB, more.
+    const LIMITS: [u32; 3] = [4 << 10, 64 << 10, 1 << 20];
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static OVERLAPPED: AtomicU64 = AtomicU64::new(0);
+    static BYTES: AtomicU64 = AtomicU64::new(0);
+    static NANOS: AtomicU64 = AtomicU64::new(0);
+    static LONGEST: AtomicU64 = AtomicU64::new(0);
+    static SIZES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    static LAST: LazyLock<Mutex<Instant>> = LazyLock::new(|| Mutex::new(Instant::now()));
+
+    pub(super) fn on() -> bool {
+        static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("VICTORY_READ_STATS").is_ok_and(|v| v.trim() == "1"));
+        *ON
+    }
+
+    pub(super) fn note(len: u32, took: Duration, overlapped: bool) {
+        let ns = took.as_nanos() as u64;
+        CALLS.fetch_add(1, Relaxed);
+        if overlapped {
+            OVERLAPPED.fetch_add(1, Relaxed);
+        }
+        BYTES.fetch_add(u64::from(len), Relaxed);
+        NANOS.fetch_add(ns, Relaxed);
+        LONGEST.fetch_max(ns, Relaxed);
+        SIZES[LIMITS.iter().position(|&l| len <= l).unwrap_or(3)].fetch_add(1, Relaxed);
+        let Ok(mut last) = LAST.try_lock() else { return };
+        let since = last.elapsed();
+        if since < Duration::from_secs(10) {
+            return;
+        }
+        *last = Instant::now();
+        drop(last);
+        let calls = CALLS.swap(0, Relaxed);
+        let bytes = BYTES.swap(0, Relaxed);
+        let ms = NANOS.swap(0, Relaxed) as f64 / 1e6;
+        let s = since.as_secs_f64();
+        let sizes: Vec<u64> = SIZES.iter().map(|c| c.swap(0, Relaxed)).collect();
+        tracing::info!(
+            "title reads (VICTORY_READ_STATS), last {s:.1} s: {calls} ReadFile calls ({} overlapped), {:.1} MB ({:.1} MB/s), \
+             {ms:.0} ms in the calls ({:.2} ms a call, longest {:.1}), sizes <=4K/<=64K/<=1M/more {}/{}/{}/{}",
+            OVERLAPPED.swap(0, Relaxed),
+            bytes as f64 / 1e6,
+            bytes as f64 / 1e6 / s,
+            if calls > 0 { ms / calls as f64 } else { 0.0 },
+            LONGEST.swap(0, Relaxed) as f64 / 1e6,
+            sizes[0],
+            sizes[1],
+            sizes[2],
+            sizes[3],
+        );
+    }
+}
+
+/// `VICTORY_READ_AHEAD=<MiB>` (0 or unset: off): the title's loads read
+/// small pieces (mostly 4 KiB) one after another through overlapped
+/// `ReadFile` calls that the host serves synchronously, ~1 ms each from the
+/// disk (run 759: 1000 calls a second, 4-7 MB/s, one thread always in the
+/// call). So after each overlapped read, workers of ours read the next
+/// `<MiB>` of the same file in 1 MiB blocks through a handle of their own,
+/// into a buffer they throw away: the pages land in the host's file cache
+/// (standby memory, which the host gives back first), and the title's next
+/// small reads are served from it. A block is read once per file; requests
+/// beyond what the workers keep up with are dropped.
+mod read_ahead {
+    use std::collections::HashSet;
+    use std::sync::mpsc::{SyncSender, sync_channel};
+    use std::sync::{LazyLock, Mutex};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_SEQUENTIAL_SCAN, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, GetFileInformationByHandle, ReOpenFile, ReadFile,
+    };
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+
+    const BLOCK: u64 = 1 << 20;
+    const WORKERS: usize = 4;
+
+    fn blocks() -> u64 {
+        static N: LazyLock<u64> = LazyLock::new(|| {
+            std::env::var("VICTORY_READ_AHEAD").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0).min(64)
+        });
+        *N
+    }
+
+    pub(super) fn on() -> bool {
+        blocks() > 0
+    }
+
+    /// (volume, file index, block) already read or being read.
+    static DONE: LazyLock<Mutex<HashSet<(u32, u64, u64)>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+    static JOBS: LazyLock<SyncSender<(usize, u64)>> = LazyLock::new(|| {
+        let (send, receive) = sync_channel::<(usize, u64)>(64);
+        let receive = std::sync::Arc::new(Mutex::new(receive));
+        for i in 0..WORKERS {
+            let receive = receive.clone();
+            let _ = std::thread::Builder::new().name(format!("victory-read-ahead-{i}")).spawn(move || {
+                let mut buffer = vec![0u8; BLOCK as usize];
+                loop {
+                    let job = receive.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    let Ok((file, from)) = job else { return };
+                    work(file as HANDLE, from, &mut buffer);
+                }
+            });
+        }
+        tracing::info!(blocks = blocks(), "read ahead of the title's overlapped reads (VICTORY_READ_AHEAD MiB)");
+        send
+    });
+
+    pub(super) fn ask(file: *mut core::ffi::c_void, from: u64) {
+        let _ = JOBS.try_send((file as usize, from));
+    }
+
+    fn work(title_file: HANDLE, from: u64, buffer: &mut [u8]) {
+        // SAFETY: plain calls on a handle of the title's; a handle closed or
+        // reused since only makes these fail or read another file.
+        unsafe {
+            let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+            if GetFileInformationByHandle(title_file, &mut info) == 0 {
+                return;
+            }
+            let id = (info.dwVolumeSerialNumber, (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow));
+            let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+            let first = from / BLOCK;
+            let wanted: Vec<u64> = {
+                let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
+                (first..first + blocks()).filter(|&b| b * BLOCK < size && done.insert((id.0, id.1, b))).collect()
+            };
+            if wanted.is_empty() {
+                return;
+            }
+            let own = ReOpenFile(
+                title_file,
+                FILE_GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                FILE_FLAG_SEQUENTIAL_SCAN,
+            );
+            if own.is_null() || own == INVALID_HANDLE_VALUE {
+                return;
+            }
+            for b in wanted {
+                let mut at: OVERLAPPED = std::mem::zeroed();
+                at.Anonymous.Anonymous.Offset = (b * BLOCK) as u32;
+                at.Anonymous.Anonymous.OffsetHigh = ((b * BLOCK) >> 32) as u32;
+                let mut got = 0u32;
+                if ReadFile(own, buffer.as_mut_ptr(), BLOCK as u32, &mut got, &mut at) == 0 {
+                    break;
+                }
+            }
+            CloseHandle(own);
+        }
+    }
+}
+
 // Kernel reads into title memory. The GPU side leaves blocks of title GPU
 // buffers read-only to see the title's next write, and the kernel's writes
 // fail there instead of faulting into its handler; the title's
@@ -536,9 +735,21 @@ pub extern "system" fn ReadFile(
     overlapped: *mut c_void,
 ) -> i32 {
     let writing = victory_gpu::kernel_writing(buffer as usize, len as usize);
+    let started = read_stats::on().then(std::time::Instant::now);
     let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
         file, buffer, len, read, overlapped,
     );
+    if let Some(started) = started {
+        read_stats::note(len, started.elapsed(), !overlapped.is_null());
+    }
+    if !overlapped.is_null() && read_ahead::on() {
+        // SAFETY: the title's OVERLAPPED; Offset/OffsetHigh are plain reads.
+        let at = unsafe {
+            let o = &*(overlapped as *const windows_sys::Win32::System::IO::OVERLAPPED);
+            u64::from(o.Anonymous.Anonymous.Offset) | (u64::from(o.Anonymous.Anonymous.OffsetHigh) << 32)
+        };
+        read_ahead::ask(file, at + u64::from(len));
+    }
     // The call's error is the title's to ask for.
     // SAFETY: plain calls.
     let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };

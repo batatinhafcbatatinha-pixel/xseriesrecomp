@@ -7,8 +7,6 @@
 
 /// (switch, value) of the default profile.
 const DEFAULTS: &[(&str, &str)] = &[
-    ("VICTORY_ADAPTIVE", "1"),
-    ("VICTORY_ALIAS_VIEW", "1"),
     ("VICTORY_ASK_FLUSH", "1"),
     ("VICTORY_ASYNC_SUBMIT", "1"),
     ("VICTORY_BACK_ALL_DIFFER", "1"),
@@ -59,7 +57,6 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("VICTORY_PRELUDE_UPLOADS", "1"),
     ("VICTORY_QUEUE_DEFER", "1"),
     ("VICTORY_QUEUE_HOST_TEXTURES", "0"),
-    ("VICTORY_RAM", "1"),
     ("VICTORY_REFRESH_BYTES", "1"),
     ("VICTORY_REFRESH_STAMP", "1"),
     ("VICTORY_REFRESH_STAMP_RANGE", "1"),

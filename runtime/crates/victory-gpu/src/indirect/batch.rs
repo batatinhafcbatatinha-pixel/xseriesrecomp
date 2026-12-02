@@ -295,15 +295,19 @@ pub(super) fn record_scoped(
         crate::barriers::site!(BarClamp);
         if !wait {
             crate::barriers::site!(BarClampMerged);
-            l.ResourceBarrier(&[transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            let moved = [transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)];
+            crate::work::barriers(&moved);
+            l.ResourceBarrier(&moved);
         } else if crate::scoped::on() && let Some(resources) = resources {
             crate::scoped::wait(l, resources);
             l.ResourceBarrier(&[transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
         } else {
-            l.ResourceBarrier(&[
+            let first = [
                 uav_barrier(),
                 transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-            ]);
+            ];
+            crate::work::barriers(&first);
+            l.ResourceBarrier(&first);
         }
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
@@ -314,8 +318,10 @@ pub(super) fn record_scoped(
         l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 1, dst.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 2, budget);
         l.Dispatch(JOBS.div_ceil(64), 1, 1);
+        crate::work::add(crate::work::C::LayerBatchClamp, 1);
         // The next clamp waits on the budget before reading it. Only the
         // records need to be visible to indirect execution here.
+        crate::work::barriers(std::slice::from_ref(&after));
         l.ResourceBarrier(&[after]);
     }
 }

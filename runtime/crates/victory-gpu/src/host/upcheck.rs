@@ -192,6 +192,7 @@ pub(super) fn record(
             let constants = [taken.at as u32, (n / 4) as u32, at as u32, (at + n) as u32, (i as u64 * ANSWER) as u32];
             list.SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
             list.Dispatch((n / 4).div_ceil(64) as u32, 1, 1);
+            crate::work::add(crate::work::C::LayerOther, 1);
             at += 2 * n;
         }
         // The sends come after the looks.
@@ -569,6 +570,7 @@ fn look(host: &Host) -> Option<u64> {
                 let constants = [at, (*n / 4) as u32, at, at, (i as u64 * ANSWER) as u32];
                 list.SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
                 list.Dispatch((*n / 4).div_ceil(64) as u32, 1, 1);
+                crate::work::add(crate::work::C::LayerOther, 1);
             }
         }
     })?;

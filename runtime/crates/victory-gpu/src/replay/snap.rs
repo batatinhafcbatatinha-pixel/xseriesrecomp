@@ -322,6 +322,9 @@ struct Capture {
     calls: Vec<(String, u64)>,
     began: Instant,
     took: BTreeMap<&'static str, std::time::Duration>,
+    /// The title's clock runs slow while the capture lives (its watchdog ends
+    /// the process after 30 s without progress; see `title_clock`).
+    _clock: crate::title_clock::Hold,
 }
 
 impl Capture {
@@ -360,6 +363,7 @@ impl Capture {
             calls: not_recorded_calls(),
             began: Instant::now(),
             took: BTreeMap::new(),
+            _clock: crate::title_clock::hold(),
         })
     }
 

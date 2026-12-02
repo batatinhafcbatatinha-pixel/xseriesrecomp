@@ -571,7 +571,7 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
             1 => "write",
             _ => "execute",
         };
-        format!(" ({kind} {:#x}: {})", p[1], memory_at(p[1]))
+        format!(" ({kind} {:#x}: {}{})", p[1], memory_at(p[1]), region_at(p[1]))
     } else if code == CPP_EXCEPTION && record.NumberParameters >= 4 && p[0] == CPP_MAGIC {
         // SAFETY: a live MSVC throw.
         format!(" (C++ {} thrown)", unsafe { thrown(&p) })
@@ -768,6 +768,30 @@ fn memory_at(address: usize) -> String {
     }
 }
 
+/// For an access to memory that is there: the allocation it lies in, what
+/// kind (private, a mapped view, an image) and the protection it was made
+/// with, so a page made read-only by the runtime is told apart from one the
+/// title or the host made so (empty where nothing is there).
+fn region_at(address: usize) -> String {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is valid.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: reads the address space's bookkeeping, not `address` itself.
+    let n = unsafe { VirtualQuery(address as *const _, &mut info, size_of_val(&info)) };
+    if n == 0 || info.State != MEM_COMMIT {
+        return String::new();
+    }
+    let kind = match info.Type {
+        MEM_MAPPED => "a mapped view",
+        MEM_IMAGE => "an image",
+        _ => "private",
+    };
+    format!(
+        "; {kind} made at {:#x} with protection {:#x}, this region {:#x}+{:#x}",
+        info.AllocationBase as usize, info.AllocationProtect, info.BaseAddress as usize, info.RegionSize
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -908,6 +932,8 @@ mod tests {
         };
         assert_eq!(memory_at(base + 8), "reserved, never committed");
         assert_eq!(memory_at(base + 0x1008), "read-only");
+        assert!(region_at(base + 0x1008).starts_with(&format!("; private made at {base:#x}")), "{}", region_at(base + 0x1008));
+        assert_eq!(region_at(base + 8), "");
         assert_eq!(memory_at(base + 0x2008), "a guard page");
         assert_eq!(memory_at(base + 0x3008), "no access");
         // SAFETY: releases the reservation made above.

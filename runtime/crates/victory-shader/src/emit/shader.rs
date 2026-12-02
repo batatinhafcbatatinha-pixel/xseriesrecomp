@@ -109,7 +109,7 @@ pub const USER_ROOT_ADDRESS: u32 = 0x104;
 pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
-pub(crate) mod flags {
+pub mod flags {
     /// ForceEarlyDepthStencil: HLSL's `[earlydepthstencil]` (no `SFI0` bit).
     pub const EARLY_DEPTH_STENCIL: u64 = 1 << 3;
     pub const RAW_BUFFERS: u64 = 1 << 4;
@@ -128,7 +128,7 @@ pub(crate) mod flags {
     pub const SAMPLER_HEAP: u64 = 1 << 31;
 }
 
-pub(crate) struct Types {
+pub struct Types {
     pub void: Ty,
     pub i1: Ty,
     pub i32: Ty,
@@ -142,7 +142,7 @@ pub(crate) struct Types {
 
 /// What a mesh shader declares beyond its thread-group size.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Mesh {
+pub struct Mesh {
     pub max_vertices: u32,
     pub max_primitives: u32,
     /// 1 lines, 2 triangles.
@@ -152,7 +152,7 @@ pub(crate) struct Mesh {
 /// What a geometry shader declares: triangles in, triangle strips out on
 /// stream 0, one instance.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Geometry {
+pub struct Geometry {
     pub max_vertices: u32,
 }
 
@@ -208,7 +208,7 @@ pub fn raw_views() -> u32 {
     RAW_VIEWS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-pub(crate) struct Shader {
+pub struct Shader {
     pub m: Module,
     pub t: Types,
     pub pixel: bool,
@@ -400,6 +400,11 @@ impl Shader {
     }
 
     /// Whether `h` is a handle made by [`Shader::root_constants_handle`].
+    /// Whether `h` is a root view's handle (not a view of the heap).
+    pub fn is_root_view(&self, h: V) -> bool {
+        self.root_srvs.iter().chain(&self.root_uavs).chain(&self.root_cbvs).any(|r| r.1 == h)
+    }
+
     pub fn is_root_constants(&self, h: V) -> bool {
         self.root_srvs.iter().any(|r| r.1 == h && self.raw_constants.contains(&r.0))
     }
@@ -627,10 +632,17 @@ impl Shader {
         // validator compares the flags with what the code uses).
         let passes = super::shader_opt() & super::bitcode::opt::MODULE
             | if super::lean() { super::bitcode::opt::LEAN } else { 0 }
-            | if super::lean_level() >= 3 { super::bitcode::opt::VECTOR } else { 0 }
-            | if crate::ir::opt::on() { super::bitcode::opt::TYPES | super::bitcode::opt::HOIST } else { 0 };
+            | if crate::ir::opt::on() { super::bitcode::opt::TYPES | super::bitcode::opt::HOIST } else { 0 }
+            | if crate::ir::opt::pipe() { super::bitcode::pipe::PIPE | super::bitcode::pipe::PIPE_PASSES } else { 0 }
+            // With the pipeline, `VICTORY_GPU_MEM`'s read reuse is one of its rounds' passes.
+            | if crate::ir::opt::pipe() && super::gpu_mem() { super::bitcode::pipe::READS } else { 0 };
         if passes != 0 {
             self.m.optimise(passes);
+            // `VICTORY_GPU_MEM`: reads made again where an identical one dominates them
+            // (`bitcode/memopt.rs`), once the clean-up made their operands one value each.
+            if passes & super::bitcode::pipe::PIPE == 0 && super::gpu_mem() && self.m.reuse_reads() {
+                self.m.optimise(passes);
+            }
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::ROVS, used.rovs),

@@ -1395,7 +1395,7 @@ pub(crate) fn rearm_deferred() {
     if blocks.is_empty() {
         return;
     }
-    let began = std::time::Instant::now();
+    let began = crate::adapt::clock();
     rearm(&mut blocks);
     crate::adapt::timed(crate::adapt::Part::Rearm, began);
 }
@@ -1825,11 +1825,9 @@ fn writes_by(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize
             #[cfg(feature = "diagnostics")]
             let guarding = std::time::Instant::now();
             let census = crate::access::on().then(std::time::Instant::now);
-            let adapt_began = crate::adapt::on().then(std::time::Instant::now);
+            let adapt_began = crate::adapt::clock();
             let written = guard(first * PAGE, last * PAGE).map(|pages| pages.into_iter().map(|p| (p, WHOLE)).collect::<Vec<_>>());
-            if let Some(began) = adapt_began {
-                crate::adapt::timed(crate::adapt::Part::GuardAsk, began);
-            }
+            crate::adapt::timed(crate::adapt::Part::GuardAsk, adapt_began);
             if let (Some(census), Some(_)) = (census, &written) {
                 use crate::access::census::{Looked, count};
                 count(Looked::Guarded, first * PAGE, (last - first) * PAGE, census.elapsed().as_micros() as u64);
@@ -2328,7 +2326,7 @@ fn open_unlocked(block: usize) -> bool {
         }
     }
     if done {
-        crate::adapt::view_faulted(block, at);
+        crate::adapt::view_faulted(block, crate::adapt::timing().then_some(at));
     }
     done
 }
@@ -3338,7 +3336,12 @@ fn guards() -> std::sync::MutexGuard<'static, Guards> {
         Ok(g) => g,
         // (Held by this, whoever panicked with it: not to be asked for again.)
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => waited(3, || GUARDS.lock().unwrap_or_else(|e| e.into_inner())),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let began = crate::adapt::clock();
+            let g = waited(3, || GUARDS.lock().unwrap_or_else(|e| e.into_inner()));
+            crate::adapt::waited(crate::adapt::Lock::Guards, began);
+            g
+        }
     };
     settle(&mut g);
     g
@@ -3432,6 +3435,7 @@ impl std::hash::Hasher for PageHash {
 pub(crate) fn landing(at: usize, len: usize) {
     // (`VICTORY_RAM_LAZY`: the guarded put does not fault into the handler.)
     crate::ram::lazy::commit(at, len);
+    crate::ram::lazy::check_committed("landing", at, len);
     // The card's results go there: not made read-only by `VICTORY_ADAPTIVE`.
     crate::adapt::release(at, len, crate::adapt::Who::Card);
     {
@@ -4180,8 +4184,9 @@ fn ours_from(at: usize, len: usize) -> usize {
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
     // (`VICTORY_RAM_LAZY`: the kernel's write would fail on a page the title
-    // has not touched yet, and its copy's bytes were lost.)
+    // has not touched yet, and its copy's bytes were lost: run 729.)
     crate::ram::lazy::commit(at, len);
+    crate::ram::lazy::check_committed("writing", at, len);
     // Blocks read-only by `VICTORY_ADAPTIVE`: the kernel's write would fail.
     crate::adapt::release(at, len, crate::adapt::Who::Kernel);
     // A GPU-resident piece there comes down first: the kernel's write does
@@ -4220,6 +4225,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     // (`VICTORY_RAM_LAZY`: the kernel's write would fail on a page not
     // committed yet.)
     crate::ram::lazy::commit(at, len);
+    crate::ram::lazy::check_committed("kernel_writing", at, len);
     crate::adapt::release(at, len, crate::adapt::Who::Kernel);
     // As in [`writing`].
     if crate::host::gpu_owned::any() {
@@ -5001,7 +5007,7 @@ pub(crate) fn install() {
         // (then nothing waits for the lock), and a copy may have guarded it
         // again since that (then it is ours again, not read-only for some
         // other reason).
-        let fault_began = std::time::Instant::now();
+        let fault_began = crate::adapt::clock();
         for _ in 0..3 {
             if !PROTECTED.any(block, block + 1) && writable(at) {
                 #[cfg(feature = "diagnostics")]
@@ -5015,29 +5021,13 @@ pub(crate) fn install() {
             let mut g = guards();
             #[cfg(feature = "diagnostics")]
             let waited = began.elapsed();
-            // `VICTORY_ADAPTIVE=2`: neighbours written every frame lately
-            // are opened in the same call (one fault for the run).
-            let (mut lo, mut hi) = (block, block + 1);
-            if crate::adapt::level() >= 2 {
-                let fits = |g: &Guards, b: usize| crate::adapt::view_predicted(b) && g.protected.contains(b) && !g.lazy.contains(b);
-                while block - lo < crate::adapt::AHEAD && lo > 0 && fits(&g, lo - 1) {
-                    lo -= 1;
-                }
-                while hi - block <= crate::adapt::AHEAD && fits(&g, hi) {
-                    hi += 1;
-                }
-            }
-            let opened = if hi - lo > 1 { open(&mut g, lo * BLOCK, hi * BLOCK) } else { open(&mut g, at, at + 1) };
+            let opened = open(&mut g, at, at + 1);
             if opened != 0 {
                 // Renderer port #2's fallback says who wrote a block of the heap.
                 crate::port_descriptors::faulted(at, r.ExceptionAddress as usize);
                 g.opened(block);
-                for b in (lo..hi).filter(|&b| b != block) {
-                    g.opened(b);
-                }
                 drop(g);
                 crate::adapt::view_faulted(block, fault_began);
-                crate::adapt::view_opened_ahead((lo..hi).filter(|&b| b != block));
                 #[cfg(feature = "diagnostics")]
                 {
                     crate::copystat::add(crate::copystat::C::GuardFaults, 1);
@@ -5179,6 +5169,7 @@ mod parts_tests {
 
     #[test]
     fn the_parts_of_a_page_written_since_it_was_taken() {
+        let _watch = crate::test_serial::watch();
         let mut j = Pages::new();
         assert_eq!(j.parts_since(7, 0), WHOLE);
         assert_eq!(j.note(7, WHOLE, 3).0, 0);
@@ -5218,6 +5209,7 @@ mod epoch_tests {
     /// A note of one page only ends the stamps that hold that page.
     #[test]
     fn a_page_epoch_only_changes_its_own_ranges() {
+        let _watch = crate::test_serial::watch();
         let epochs = Epochs::new();
         epochs.bump(5);
         assert_eq!(epochs.sum(0, 4), 0);
@@ -5233,6 +5225,7 @@ mod epoch_tests {
     /// The counters cross a 4 GiB piece without losing a bump.
     #[test]
     fn page_epochs_join_at_the_piece_boundary() {
+        let _watch = crate::test_serial::watch();
         let epochs = Epochs::new();
         let last = Epochs::PAGES - 1;
         epochs.bump(last);
@@ -5319,6 +5312,7 @@ mod tests {
 
     #[test]
     fn epoch_sums_by_groups_are_the_page_sums() {
+        let _watch = crate::test_serial::watch();
         let epochs = Box::new(Epochs::new());
         let naive = |e: &Epochs, first: usize, last: usize| -> u64 {
             (first..last)
@@ -5362,6 +5356,7 @@ mod tests {
 
     #[test]
     fn a_range_is_known_when_each_block_is_published_or_lazy() {
+        let _watch = crate::test_serial::watch();
         let (published, lazy) = (Box::new(super::Bits::new()), Box::new(super::Bits::new()));
         // Blocks 60..70 cross a word.
         for b in 60..64 {
@@ -5387,6 +5382,7 @@ mod tests {
     #[test]
     #[ignore = "moves the write watch's process-wide epoch; a process of its own"]
     fn a_held_block_is_no_access_until_released() {
+        let _watch = crate::test_serial::watch();
         use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualQuery};
         let protect = |at: usize| {
             // SAFETY: plain data filled in by the query.
@@ -5430,6 +5426,7 @@ mod tests {
     #[test]
     #[ignore = "moves the write watch's process-wide epoch; a process of its own"]
     fn a_guarded_block_is_taken_and_given_back_to_its_guard() {
+        let _watch = crate::test_serial::watch();
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_WRITE, MEMORY_BASIC_INFORMATION, MapViewOfFile, PAGE_NOACCESS, PAGE_READONLY,
             UnmapViewOfFile, VirtualQuery,
@@ -5476,6 +5473,7 @@ mod tests {
 
     #[test]
     fn written_pages_are_reported_to_every_asker() {
+        let _watch = crate::test_serial::watch();
         // SAFETY: a fresh write-watched allocation, freed at the end.
         let p = unsafe {
             VirtualAlloc(
@@ -5516,6 +5514,7 @@ mod tests {
     /// lands and the block counts as written.
     #[test]
     fn kernel_reads_into_guarded_blocks_after_opening() {
+        let _watch = crate::test_serial::watch();
         use std::io::{Read, Seek, Write};
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile,
@@ -5630,6 +5629,7 @@ mod tests {
     /// read itself leaves it open: the read lands, and is seen.
     #[test]
     fn a_refresh_leaves_open_what_the_kernel_is_writing() {
+        let _watch = crate::test_serial::watch();
         use std::io::{Read, Seek, Write};
         use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile};
         // SAFETY: a pagefile section of two blocks, mapped read-write.
@@ -5681,6 +5681,7 @@ mod tests {
     /// the runtime has begun to change; after that it is again.
     #[test]
     fn what_is_left_alone_is_no_known_hole() {
+        let _watch = crate::test_serial::watch();
         let p = placeholder(3);
         let known = |block: usize| published(p + block * BLOCK, p + (block + 1) * BLOCK);
         let ask = || writes(p, p + 3 * BLOCK, true).expect("as a view");
@@ -5721,6 +5722,7 @@ mod tests {
     /// begun to unmap: no note of it stays behind.
     #[test]
     fn nothing_is_guarded_between_our_forgetting_it_and_its_unmapping() {
+        let _watch = crate::test_serial::watch();
         use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile};
         // SAFETY: a pagefile section of a block, mapped read-write.
         let view = unsafe {
@@ -5750,6 +5752,7 @@ mod tests {
     /// taken for them: code stays code, private memory is not guarded.
     #[test]
     fn other_memory_at_a_guarded_address_keeps_its_protection() {
+        let _watch = crate::test_serial::watch();
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER, MapViewOfFile3, PAGE_EXECUTE_READ,
             PAGE_EXECUTE_READWRITE, UnmapViewOfFile2,
@@ -5813,6 +5816,7 @@ mod tests {
     /// its length or the allocation.
     #[test]
     fn freed_memory_leaves_no_notes() {
+        let _watch = crate::test_serial::watch();
         let p = placeholder(3);
         let noted = |block: usize| {
             let g = guards();
@@ -5844,6 +5848,7 @@ mod tests {
     /// copied.
     #[test]
     fn the_rest_of_the_one_asking_has_a_number_of_its_own() {
+        let _watch = crate::test_serial::watch();
         // SAFETY: a fresh write-watched allocation, freed at the end.
         let p = unsafe {
             VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
@@ -5863,11 +5868,44 @@ mod tests {
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }
 
+    /// Two consumers of one submission's asking are answered from the
+    /// journal, the kernel asked once; a write between them is seen at the
+    /// latest by the next asking.
+    #[test]
+    fn two_consumers_of_one_asking_ask_the_kernel_once_and_a_write_between_is_seen_next() {
+        let _watch = crate::test_serial::watch();
+        // SAFETY: a fresh write-watched allocation, freed at the end.
+        let p = unsafe {
+            VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(p, 0);
+        let (one, two) = (p / PAGE + 1, p / PAGE + 2);
+        let has = |a: &(u64, Vec<(usize, u64)>), page: usize| a.1.iter().any(|e| e.0 == page);
+        // SAFETY (all): committed pages of ours.
+        unsafe { ((p + PAGE) as *mut u8).write_volatile(1) };
+        let ranges = [(p, p + 4 * PAGE)];
+        ask_once(&ranges);
+        let first = writes(p, p + 4 * PAGE, false).expect("watched");
+        assert_eq!(ASK_KIND.with(|k| k.get()), Answer::Ahead as u8, "from the journal");
+        unsafe { ((p + 2 * PAGE) as *mut u8).write_volatile(1) };
+        let second = writes(p + PAGE, p + 3 * PAGE, false).expect("watched");
+        assert_eq!(ASK_KIND.with(|k| k.get()), Answer::Ahead as u8, "the second consumer asks nothing");
+        assert!(has(&first, one) && has(&second, one));
+        ask_once_end();
+        ask_once(&ranges);
+        let next = writes(p, p + 4 * PAGE, false).expect("watched");
+        assert!(has(&next, two), "seen by the next asking");
+        ask_once_end();
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
     /// A flush's asking holds a range that lies alone, finds the page the
     /// title wrote, and lets `writes` answer from the journal; the asking
     /// ends with the flush.
     #[test]
     fn a_flush_asks_for_a_lone_range_and_keeps_the_answer() {
+        let _watch = crate::test_serial::watch();
         // SAFETY: a fresh write-watched allocation, freed at the end.
         let p = unsafe {
             VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
@@ -5894,6 +5932,7 @@ mod tests {
     /// title code.
     #[test]
     fn a_block_guarded_before_we_were_told_of_its_view_can_be_written() {
+        let _watch = crate::test_serial::watch();
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile,
@@ -5936,6 +5975,7 @@ mod tests {
 
     #[test]
     fn writes_in_partly_committed_view_blocks_are_reported() {
+        let _watch = crate::test_serial::watch();
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
@@ -5997,6 +6037,7 @@ mod tests {
     /// or mapped since.
     #[test]
     fn a_range_that_begins_in_an_unmapped_block_is_guarded() {
+        let _watch = crate::test_serial::watch();
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER,
             MEM_RESERVE_PLACEHOLDER, MapViewOfFile3, PAGE_NOACCESS, UnmapViewOfFile2,
@@ -6088,6 +6129,7 @@ mod tests {
     /// again (they cannot be guarded) until the runtime maps them.
     #[test]
     fn unmapped_blocks_are_reported_once_until_mapped() {
+        let _watch = crate::test_serial::watch();
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER,
             MEM_RESERVE_PLACEHOLDER, MapViewOfFile3, PAGE_NOACCESS, UnmapViewOfFile2,
@@ -6221,6 +6263,7 @@ mod tests {
     /// guarded view's next check reports the pages written.
     #[test]
     fn a_write_through_another_view_is_reported_at_the_guarded_one() {
+        let _watch = crate::test_serial::watch();
         const SIZE: usize = 2 * BLOCK;
         let (section, guarded, other) = two_views(SIZE);
         let pages = |block: usize| (guarded + block * BLOCK) / PAGE;
@@ -6240,6 +6283,7 @@ mod tests {
     /// guarded view checks its pages again (and guards the new view).
     #[test]
     fn a_view_mapped_beside_a_guarded_one_makes_it_check_again() {
+        let _watch = crate::test_serial::watch();
         const SIZE: usize = 2 * BLOCK;
         let (section, guarded, other) = two_views(SIZE);
         let pages = |block: usize| (guarded + block * BLOCK) / PAGE;
@@ -6262,6 +6306,7 @@ mod tests {
     /// as written, and it is guarded as any view from then on.
     #[test]
     fn a_view_in_the_books_alone_is_guarded_there() {
+        let _watch = crate::test_serial::watch();
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_WRITE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS,
             MapViewOfFile, MapViewOfFile3, PAGE_NOACCESS, UnmapViewOfFile, VirtualAlloc2,
@@ -6357,6 +6402,7 @@ mod tests {
     /// (`writing`): the other views' next checks report the pages written.
     #[test]
     fn a_write_told_at_one_view_is_reported_at_the_others() {
+        let _watch = crate::test_serial::watch();
         const SIZE: usize = 2 * BLOCK;
         let (section, guarded, other) = two_views(SIZE);
         let pages = |block: usize| (guarded + block * BLOCK) / PAGE;
@@ -6379,6 +6425,7 @@ mod tests {
     /// keep the bytes from before the write.
     #[test]
     fn a_write_is_reported_at_every_checked_view() {
+        let _watch = crate::test_serial::watch();
         const SIZE: usize = 2 * BLOCK;
         let (section, one, two) = two_views(SIZE);
         let pages = |view: usize, block: usize| (view + block * BLOCK) / PAGE;
@@ -6405,6 +6452,7 @@ mod tests {
     /// guarded again and, unwritten, costs nothing.
     #[test]
     fn adaptive_a_write_through_an_alias_is_told_at_every_view() {
+        let _watch = crate::test_serial::watch();
         crate::adapt::on_in_test();
         let (section, one, two) = two_views(BLOCK);
         let page = |view: usize| view / PAGE;
@@ -6434,58 +6482,11 @@ mod tests {
         drop_views(section, &[one, two], BLOCK);
     }
 
-    /// `VICTORY_ADAPTIVE=2`: view blocks written one after another every
-    /// frame are opened together by the first one's fault, and told written
-    /// at the next asking, as faulted ones.
-    #[test]
-    fn adaptive_a_run_written_every_frame_is_opened_by_one_fault() {
-        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-        use windows_sys::Win32::System::Memory::{
-            CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, UnmapViewOfFile,
-        };
-        const N: usize = 4;
-        // SAFETY (all): a fresh section of four blocks, one view of it.
-        let (section, view) = unsafe {
-            let section = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, (N * BLOCK) as u32, std::ptr::null());
-            assert!(!section.is_null());
-            let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, N * BLOCK).Value as usize;
-            assert_ne!(view, 0);
-            crate::inplace::title_memory_view(view, N * BLOCK, section as usize, 0);
-            (section, view)
-        };
-        let pages: Vec<usize> = (0..N).map(|k| view / PAGE + k).collect();
-        let base = 140_000;
-        crate::adapt::ahead_in_test(base);
-        assert_eq!(guard(view, view + N * BLOCK), Some(pages.clone()));
-        for frame in base + 1..base + 3 {
-            crate::adapt::ahead_in_test(frame);
-            for k in 0..N {
-                assert!(!writable(view + k * BLOCK), "frame {frame}: block {k} guarded");
-                unsafe { ((view + k * BLOCK + 8) as *mut u8).write(frame as u8) };
-            }
-            assert_eq!(guard(view, view + N * BLOCK), Some(pages.clone()));
-        }
-        // The third frame: the first write opens the run.
-        crate::adapt::ahead_in_test(base + 3);
-        unsafe { ((view + 8) as *mut u8).write(3) };
-        for k in 1..N {
-            assert!(writable(view + k * BLOCK), "block {k} opened with the first");
-        }
-        unsafe { ((view + 2 * BLOCK + 8) as *mut u8).write(7) };
-        assert_eq!(guard(view, view + N * BLOCK), Some(pages.clone()), "all told written");
-        assert_eq!(guard(view, view + N * BLOCK), Some(Vec::new()));
-        title_memory_remapped(view, N * BLOCK);
-        // SAFETY: ours to unmap and close.
-        unsafe {
-            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ });
-            CloseHandle(section);
-        }
-    }
-
     /// A write opens the view it goes through and no other: the others stay
     /// read-only, are told as written, and take writes of their own.
     #[test]
     fn a_write_opens_the_view_it_goes_through() {
+        let _watch = crate::test_serial::watch();
         let (section, one, two) = two_views(BLOCK);
         let page = |view: usize| view / PAGE;
         for view in [one, two] {
@@ -6517,6 +6518,7 @@ mod tests {
     /// as written at each asking, at every view of it, until it has rested.
     #[test]
     fn a_block_just_written_rests() {
+        let _watch = crate::test_serial::watch();
         let (section, one, two) = two_views(BLOCK);
         let page = one / PAGE;
         let rests = |rests: bool| REST_IN_TEST.set(std::time::Duration::from_secs(if rests { 3600 } else { 0 }));
@@ -6544,6 +6546,7 @@ mod tests {
     /// every view, and guarded again when that is over.
     #[test]
     fn a_block_written_again_and_again_rests_longer() {
+        let _watch = crate::test_serial::watch();
         const KEEP: std::time::Duration = std::time::Duration::from_millis(300);
         let (section, one, two) = two_views(BLOCK);
         let page = |view: usize| view / PAGE;
@@ -6582,6 +6585,7 @@ mod tests {
     /// block stays read-only; until it has had its share.
     #[test]
     fn what_the_title_puts_in_beside_a_guard_is_told() {
+        let _watch = crate::test_serial::watch();
         let (section, one, two) = two_views(BLOCK);
         crate::title_memory_section(section, BLOCK as u64, true);
         let page = |view: usize| view / PAGE;
@@ -6630,6 +6634,7 @@ mod tests {
     /// after, the block's guard and what the next asking says.
     #[test]
     fn stores_and_copies_of_the_title_leave_the_guard() {
+        let _watch = crate::test_serial::watch();
         use std::sync::atomic::{AtomicU32, Ordering};
         unsafe extern "system-unwind" fn real(to: *mut u8, from: *const u8, n: usize) -> *mut u8 {
             // SAFETY: by the caller.
@@ -6701,6 +6706,7 @@ mod tests {
     /// written since; where they are not known, all of it.
     #[test]
     fn what_is_taken_again_is_what_was_written() {
+        let _watch = crate::test_serial::watch();
         // SAFETY: a fresh write-watched allocation, freed at the end.
         let p = unsafe {
             VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
@@ -6735,6 +6741,7 @@ mod tests {
     /// The frames pages were last landed in.
     #[test]
     fn landed_pages_are_known_by_their_frame() {
+        let _watch = crate::test_serial::watch();
         static LANDED: Landed = Landed([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Landed::PIECES]);
         let landed = &LANDED;
         for page in [0, 5, Landed::PAGES - 1, Landed::PAGES, 7 * Landed::PAGES + 3] {
@@ -6784,6 +6791,7 @@ mod tests {
     /// the write through one takes the bits of all.
     #[test]
     fn bits_go_at_every_view() {
+        let _watch = crate::test_serial::watch();
         const SIZE: usize = 2 * BLOCK;
         let (section, one, two) = two_views(SIZE);
         let ask = |at: usize| writes(at, at + SIZE, true).expect("a view");
@@ -6805,6 +6813,7 @@ mod tests {
     /// is told as written at every asking, and the first is not guarded.
     #[test]
     fn what_the_kernel_writes_through_is_not_guarded_for_another_view() {
+        let _watch = crate::test_serial::watch();
         let (section, one, two) = two_views(BLOCK);
         let page = one / PAGE;
         assert_eq!(guard(one, one + BLOCK), Some(vec![page]));
@@ -6830,6 +6839,7 @@ mod tests {
     /// wrote while a submission's one asking stands.
     #[test]
     fn what_is_put_in_beside_the_guards_is_told_at_every_view() {
+        let _watch = crate::test_serial::watch();
         let (section, one, two) = two_views(BLOCK);
         writes(two, two + BLOCK, true).expect("a view");
         let (before, _) = writes(two, two + BLOCK, true).expect("a view");
@@ -6845,6 +6855,7 @@ mod tests {
     /// count as written wherever else they are shown.
     #[test]
     fn a_view_being_split_leaves_its_pages_unguarded_elsewhere() {
+        let _watch = crate::test_serial::watch();
         const SIZE: usize = 3 * BLOCK;
         let (section, one, two) = two_views(SIZE);
         let pages: Vec<usize> = (0..3).map(|k| one / PAGE + k).collect();
@@ -6872,6 +6883,7 @@ mod tests {
     /// itself: the others stay writable, and nothing looks through them all.
     #[test]
     fn a_page_of_many_views_is_guarded_one_view_at_a_time() {
+        let _watch = crate::test_serial::watch();
         let (section, one, two) = two_views(BLOCK);
         let filler = one + (1 << 45);
         for n in 0..MANY_VIEWS {
@@ -6891,6 +6903,7 @@ mod tests {
     /// to overflow. Up there no test has guarded blocks.
     #[test]
     fn ranges_past_the_address_space_end_do_not_overflow() {
+        let _watch = crate::test_serial::watch();
         let top = usize::MAX - 16;
         writing(top, PAGE);
         title_memory_remapped(top, usize::MAX);
@@ -6906,6 +6919,7 @@ mod tests {
     /// 2 and 0.)
     #[test]
     fn faults_that_take_no_lock_tell_the_same() {
+        let _watch = crate::test_serial::watch();
         UNLOCKED_IN_TEST.set(true);
         a_write_through_another_view_is_reported_at_the_guarded_one();
         a_write_is_reported_at_every_checked_view();
@@ -6925,6 +6939,7 @@ mod tests {
     /// before that.
     #[test]
     fn a_fault_that_takes_no_lock_is_settled_by_the_next_holder() {
+        let _watch = crate::test_serial::watch();
         let (section, one, two) = two_views(BLOCK);
         let block = |view: usize| view / BLOCK;
         for view in [one, two, one, two] {
@@ -6959,6 +6974,7 @@ mod tests {
     /// nor noted clean or published. Settled, all is as after a fault.
     #[test]
     fn an_unsettled_block_is_told_and_left_alone() {
+        let _watch = crate::test_serial::watch();
         use std::sync::atomic::Ordering::SeqCst;
         let (section, one, two) = two_views(BLOCK);
         let block = |view: usize| view / BLOCK;
@@ -7004,6 +7020,7 @@ mod tests {
     /// tells them.
     #[test]
     fn faults_at_once_on_one_block_all_go_on() {
+        let _watch = crate::test_serial::watch();
         const THREADS: usize = 8;
         const ROUNDS: usize = 100;
         let (section, one, two) = two_views(2 * BLOCK);
@@ -7056,6 +7073,7 @@ mod mapping_tests {
     /// a read in place waits for a change of mapping.
     #[test]
     fn reads_in_place_and_remappings_wait_for_each_other() {
+        let _watch = crate::test_serial::watch();
         // A reader holds; the change does not begin until it lets go.
         let changed = Arc::new(AtomicBool::new(false));
         let reading = title_memory_reading();
@@ -7105,6 +7123,7 @@ mod many_askers_tests {
     /// its own asking or by one that took the kernel's answer before it).
     #[test]
     fn no_write_is_lost_between_askers() {
+        let _watch = crate::test_serial::watch();
         const MEM_WRITE_WATCH: u32 = 0x20_0000;
         const PAGES: usize = 48;
         const THREADS: usize = 8;
@@ -7173,6 +7192,7 @@ mod many_askers_tests {
     /// view and of three, resting and not.
     #[test]
     fn no_write_is_lost_when_faults_take_no_lock() {
+        let _watch = crate::test_serial::watch();
         const ALL: u32 = u32::MAX;
         const HALF: u32 = 0x5555_5555;
         writes_to_views_are_not_lost::<1>(0, ALL);
@@ -7339,6 +7359,7 @@ mod many_askers_tests {
     /// allocated there. A hole that is no placeholder's is asked about.
     #[test]
     fn holes_are_known_until_the_runtime_tells() {
+        let _watch = crate::test_serial::watch();
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
         const BLOCKS: usize = 8;
         // SAFETY (all): a placeholder and a section of our own, which stay.
@@ -7424,6 +7445,7 @@ mod many_askers_tests {
     /// whoever asks after it, and blocks are known by their bits meanwhile.
     #[test]
     fn no_mapping_is_lost_between_askers() {
+        let _watch = crate::test_serial::watch();
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
         const BLOCKS: usize = 12;
@@ -7514,6 +7536,7 @@ mod many_askers_tests {
     /// The two tests around, with write faults that take no lock.
     #[test]
     fn bits_and_holes_with_faults_that_take_no_lock() {
+        let _watch = crate::test_serial::watch();
         super::UNLOCKED_IN_TEST.set(true);
         bits_go_with_the_guard();
         holes_are_known_until_the_runtime_tells();
@@ -7524,6 +7547,7 @@ mod many_askers_tests {
     /// or forgets it.
     #[test]
     fn bits_go_with_the_guard() {
+        let _watch = crate::test_serial::watch();
         // SAFETY: a view of a section of our own, which stays.
         let at = unsafe {
             let section =
@@ -7559,6 +7583,7 @@ mod many_askers_tests {
     /// A range's bits are all of its blocks', whatever lies beside them.
     #[test]
     fn bits_of_ranges() {
+        let _watch = crate::test_serial::watch();
         static BITS: super::Bits = super::Bits::new();
         let blocks = [0usize, 1, 63, 64, 65, 127, 128, 200, 65535, 65536, 65537, 1 << 20, (1 << 31) - 1];
         for &b in &blocks {
@@ -7633,6 +7658,7 @@ mod many_askers_tests {
     /// the consumer can take only the askings after its cursor.
     #[test]
     fn a_note_names_the_parts_of_its_own_asking() {
+        let _watch = crate::test_serial::watch();
         use super::{BTreeMap, Pages, WHOLE};
         let mut j = Pages::new();
         let mut dirty: BTreeMap<u64, Vec<(usize, u16)>> = BTreeMap::new();

@@ -1,0 +1,35 @@
+{
+ "name": "walk",
+ "description": "Walk forward, turn in steps, stop, walk back. ~60 s.",
+ "steps": [
+  {
+   "wait": 2
+  },
+  {
+   "repeat": 3,
+   "steps": [
+    {
+     "hold": 8,
+     "ly": 1.0
+    },
+    {
+     "hold": 1.5,
+     "ly": 0.6,
+     "rx": 0.7
+    },
+    {
+     "hold": 6,
+     "ly": 0.5,
+     "lx": 0.5
+    },
+    {
+     "hold": 2
+    },
+    {
+     "hold": 6,
+     "ly": -0.6
+    }
+   ]
+  }
+ ]
+}

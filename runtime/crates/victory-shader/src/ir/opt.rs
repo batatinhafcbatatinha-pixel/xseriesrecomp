@@ -16,11 +16,14 @@
 //! drops what nothing reads (`DEAD`) and uses what a branch says (`FACTS`). The passes of this
 //! switch act on the same module, where the types the lowering chose are visible.
 
-/// `VICTORY_SHADER_IR=1`: see the module. Off when unset.
+/// `VICTORY_SHADER_IR=1`: see the module. Off when unset; on with [`pipe`].
 pub fn on() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_IR.get() {
         return on;
+    }
+    if pipe() {
+        return true;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_SHADER_IR").is_ok_and(|v| v.trim() == "1"))
@@ -30,4 +33,24 @@ pub fn on() -> bool {
 thread_local! {
     /// A test's setting of [`on`], for its thread only.
     pub(crate) static TEST_IR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_SHADER_PIPE=1` (off when unset): the translated module goes through one pass
+/// pipeline run to a fixed point (`emit/bitcode/pipe.rs`): value numbering, folding, branch
+/// facts, the lanes a value is seen in (guard selects of guarded sequences), shift and mask
+/// chains, hoisting, float joins as floats, dead code. Implies [`on`]. Every form is exact.
+/// Part of the translation and of the shader cache key (`VICTORY_SHADER_SWITCHES`).
+pub fn pipe() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PIPE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_SHADER_PIPE").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's setting of [`pipe`], for its thread only.
+    pub(crate) static TEST_PIPE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }

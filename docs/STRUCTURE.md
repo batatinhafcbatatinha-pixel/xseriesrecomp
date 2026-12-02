@@ -81,6 +81,20 @@ groups (`barriers.rs`), zero-copy windows (`zerocopy.rs`), a coherence directory
 (`port_descriptors.rs` in the GPU crate, `descriptor_sites.rs` in the loader). Each is behind its own switch
 and off by default; see `RUNTIME-SWITCHES.md`.
 
+State after the sync of 2026-12-02: new modules, each behind its own switch unless stated. In `victory-gpu`:
+`title_clock.rs` (the title's `QueryPerformanceCounter`, slowed while the frame recorder holds the title; always
+on, served by `victory-hle` `modules/clock.rs`), `coherence.rs` (`VICTORY_COHERENCE_CHECK`), `frametimes.rs`
+(`VICTORY_FRAME_TIMES`), `work.rs` (`VICTORY_GPU_WORK`), `ram/give.rs`, `ram/owners.rs`, `ram/parked.rs`,
+`ram/sys.rs` (the memory census by owner and the `VICTORY_RAM=2` / `VICTORY_RAM_GIVE` cuts), `test_serial.rs`
+(tests that need the process alone). `replay/play.rs` makes the runtime's castable textures castable again
+(`castable`) and checks the card after each setup step. In `victory-hle`: `kernel_writers.rs`, `modules/clock.rs`,
+and in `modules/files.rs` the read statistics and buffered reads (`VICTORY_READ_STATS`, `VICTORY_FILE_BUFFERED`,
+`VICTORY_READ_AHEAD`). In `victory-shader/src/emit`: `wave_form.rs`, `elect.rs`, `memplan.rs`, `proven.rs`,
+`bitcode/memopt.rs`, `bitcode/pipe.rs` (translation switches). New crate `crates/victory-xlat`: an offline
+prototype that lifts the console's shader machine code, checks rewrites for equality and names proven forms
+(`VICTORY_SHADER_PROVEN`); not used by the runtime at run time. New `tools/validate`: Python tools that read a
+run's log and screenshots (`validate.py run-report`), make pad routes (`routes.py`) and health summaries.
+
 ## `crates/victory-hle`
 
 Resolution order for every import: an implementation in `modules`, then the host if `HostPolicy` allows that DLL,

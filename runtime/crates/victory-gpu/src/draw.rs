@@ -2861,8 +2861,8 @@ impl State {
             let Some((view, key)) = host.prepare_bake_slot(index, handle) else { continue };
             n[1] += 1;
             let placed = crate::descriptor::host::placed_texture(&view);
-            let resource = match placed.as_ref().or(Some(&view)) {
-                Some(&View::Shader(resource, _)) => resource as This,
+            let (resource, view_desc) = match placed.as_ref().or(Some(&view)) {
+                Some(&View::Shader(resource, desc)) => (resource as This, desc),
                 _ => continue,
             };
             let mut first = 0;
@@ -2878,6 +2878,16 @@ impl State {
                 }
             }
             let shown = host.texture_slot_made_from(index, handle);
+            // `VICTORY_ALIAS_VIEW=1`: a view of the texture the host writes
+            // (`crate::usage::shared_view`): no copy of its own is made.
+            if crate::usage::shared_view(resource, view_desc.as_ref()) {
+                readable(list, ResourceType::Srv, &view);
+                n[if shown { 2 } else { 5 }] += 1;
+                if !shown {
+                    sync.publish.push((index, handle, key));
+                }
+                continue;
+            }
             let had_copy = crate::resource::made_copy(resource).is_some();
             let Some(texture) = crate::resource::host_resource(resource) else {
                 // The host refused it (its creation failed).
@@ -3608,8 +3618,8 @@ impl State {
                 served = false;
                 break;
             }
-            let resource = match placed.as_ref().or(view.as_ref()) {
-                Some(&View::Shader(resource, _)) => resource as This,
+            let (resource, view_desc) = match placed.as_ref().or(view.as_ref()) {
+                Some(&View::Shader(resource, desc)) => (resource as This, desc),
                 _ => {
                     at_once(true);
                     outcome(slot_outcome::NOTHING);
@@ -3618,6 +3628,17 @@ impl State {
                     continue;
                 }
             };
+            // `VICTORY_ALIAS_VIEW=1`: the slot is a view of the texture the
+            // host writes in the same memory (`crate::usage::shared_view`): as
+            // a view of a texture the host writes, nothing to upload, and no
+            // copy of its own made (nor its staging buffer).
+            if crate::usage::shared_view(resource, view_desc.as_ref()) {
+                at_once(true);
+                outcome(slot_outcome::NOTHING);
+                HEAP_TEXTURE_NOTHING[2].fetch_add(1, Ordering::Relaxed);
+                tells.tell(index, write, Told::Done(None));
+                continue;
+            }
             let texture = timed(5, || crate::resource::host_resource(resource));
             #[cfg(feature = "diagnostics")]
             crate::readcensus::picked(resource);
@@ -3933,6 +3954,12 @@ impl State {
         }
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        if crate::work::counting() {
+            let t = p.stages.first().map(|s| s.translated());
+            let console = t.and_then(|t| t.threads);
+            let host = t.and_then(|t| crate::work::host_group(t.threads, t.host.wave_pairs));
+            crate::work::title_dispatch([x, y, z], console, host);
+        }
         // `VICTORY_DISPATCH_REPEAT` (a study aid): the same dispatch again, that many times.
         for _ in 0..dispatch_repeat(&p.name) {
             // SAFETY: as above.
@@ -5684,6 +5711,7 @@ impl State {
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
+        crate::work::add(crate::work::C::TitleIndirect, 1);
         true
     }
 }

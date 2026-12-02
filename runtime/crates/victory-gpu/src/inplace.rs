@@ -380,6 +380,21 @@ pub(crate) fn section_committed(section: usize) -> Option<(bool, u64)> {
     views().sections.iter().find(|s| s.0 == section).map(|s| (s.2, s.1))
 }
 
+/// For the memory census (`crate::ram::census`): the title's views (address,
+/// bytes, section, offset) and our views of whole sections (address, bytes,
+/// section), copied out under the read lock.
+pub(crate) fn census_views() -> (Vec<(usize, usize, usize, u64)>, Vec<(usize, usize, usize)>) {
+    let v = views();
+    let title = v.views.iter().map(|(&at, &(len, section, offset))| (at, len, section, offset)).collect();
+    let whole = v
+        .whole
+        .iter()
+        .filter(|w| w.1 != 0)
+        .filter_map(|&(section, base)| v.sections.iter().find(|s| s.0 == section).map(|s| (base, s.1 as usize, section)))
+        .collect();
+    (title, whole)
+}
+
 /// The runtime made a section of `bytes` for physical pages; `committed`
 /// if with `SEC_COMMIT` (only such a section can be opened as a heap).
 pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
@@ -1395,6 +1410,7 @@ pub(crate) mod tests {
     /// views from elsewhere it is scattered; over a gap it has holes.
     #[test]
     fn the_views_say_how_much_of_a_range_is_there() {
+        let _watch = crate::test_serial::watch();
         const K64: usize = 64 << 10;
         // Addresses nothing has: only the record is asked.
         let at = 0x7ff1_0000_0000_usize;
@@ -1465,6 +1481,7 @@ pub(crate) mod tests {
     /// What the runtime forgets when memory is mapped anew.
     #[test]
     fn remapped_memory_forgets_its_views() {
+        let _watch = crate::test_serial::watch();
         let at = 0x7_4000_0000usize;
         title_memory_view(at, 4 * K64, 77, 0);
         title_memory_view(at + 4 * K64, K64, 77, 4 * K64 as u64);
@@ -1583,6 +1600,7 @@ pub(crate) mod tests {
     /// The census names each kind of memory.
     #[test]
     fn census_tells_private_memory_from_views() {
+        let _watch = crate::test_serial::watch();
         // SAFETY: an allocation of the test's own.
         unsafe {
             let base = mem::VirtualAlloc(std::ptr::null(), 8 * K64, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE) as u64;

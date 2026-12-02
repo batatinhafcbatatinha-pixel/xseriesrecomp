@@ -72,6 +72,8 @@ pub struct Options {
     pub only_buffers: Vec<String>,
     pub no_barriers: bool,
     pub merge_barriers: bool,
+    /// Moves between the two shader read states joined (`edit::read_states`).
+    pub read_states: bool,
     pub skip_clamps: bool,
     /// The clamps in batches (`edit::batch_clamps`); 2: carefully.
     pub batch_clamps: u32,
@@ -122,6 +124,7 @@ impl Default for Options {
             only_buffers: Vec::new(),
             no_barriers: false,
             merge_barriers: false,
+            read_states: false,
             skip_clamps: false,
             batch_clamps: 0,
             skip_hash_passes: false,
@@ -147,6 +150,7 @@ impl Options {
     fn edited(&self) -> bool {
         self.no_barriers
             || self.merge_barriers
+            || self.read_states
             || self.skip_clamps
             || self.batch_clamps > 0
             || self.skip_hash_passes
@@ -162,6 +166,7 @@ impl Options {
         Options {
             no_barriers: false,
             merge_barriers: false,
+            read_states: false,
             skip_clamps: false,
             batch_clamps: 0,
             skip_hash_passes: false,
@@ -632,8 +637,10 @@ impl Player {
         };
         let mut at = Instant::now();
         player.make_resources(options.buffers, &options.only_buffers).context("creating replay resources")?;
+        player.still_there("creating replay resources")?;
         step("resources", &mut at);
         player.make_pipelines(options.shaders.as_deref()).context("creating replay pipelines")?;
+        player.still_there("creating replay pipelines")?;
         step("pipelines", &mut at);
         player.make_descriptors().context("creating replay descriptor heaps")?;
         step("descriptors", &mut at);
@@ -734,6 +741,22 @@ impl Player {
         }
     }
 
+    /// Fails, naming the step and what the debug layer said, if the card is
+    /// gone after `step` (a removal shows only at the next call that checks).
+    fn still_there(&self, step: &str) -> Result<()> {
+        // SAFETY: a plain query.
+        let reason = unsafe { self.device.GetDeviceRemovedReason() };
+        if reason.is_ok() {
+            return Ok(());
+        }
+        if let Some(queue) = &self.info {
+            for message in debug_messages(queue) {
+                tracing::error!("{message}");
+            }
+        }
+        anyhow::bail!("the card was lost while {step}: {reason:?}")
+    }
+
     fn make_resources(&mut self, buffers: Buffers, only: &[String]) -> Result<()> {
         // A heap of memory the CPU sees becomes one the card may write too:
         // what the CPU wrote is put back by the card.
@@ -831,6 +854,7 @@ impl Player {
             self._heaps.extend(heap.map(|heap| (h.id, heap)));
         }
         let mut failed = 0;
+        let mut castables = 0u32;
         let mut moves: BTreeMap<String, (u32, u64)> = BTreeMap::new();
         for (index, r) in self.frame.resources.iter().enumerate() {
             if lean.as_ref().is_some_and(|k| !k.contains(&r.id)) {
@@ -854,6 +878,11 @@ impl Player {
             let result = unsafe {
                 match &r.place {
                     Place::Placed { heap, offset } => match self._heaps.get(heap) {
+                        Some(h) if let Some(t) = castable_placed(&self.device, h, *offset, &desc, clear) => {
+                            made = Some(t);
+                            castables += 1;
+                            Ok(())
+                        }
                         Some(h) => self.device.CreatePlacedResource(
                             h,
                             *offset,
@@ -871,28 +900,42 @@ impl Player {
                         } else {
                             D3D12_RESOURCE_STATE_COMMON
                         };
-                        self.device.CreateCommittedResource(
-                            &p,
-                            D3D12_HEAP_FLAGS(flags & !DROP),
-                            &desc,
-                            state,
-                            clear,
-                            &mut made,
-                        )
+                        if let Some(t) = castable(&self.device, &p, D3D12_HEAP_FLAGS(flags & !DROP), &desc, clear) {
+                            made = Some(t);
+                            castables += 1;
+                            Ok(())
+                        } else {
+                            self.device.CreateCommittedResource(
+                                &p,
+                                D3D12_HEAP_FLAGS(flags & !DROP),
+                                &desc,
+                                state,
+                                clear,
+                                &mut made,
+                            )
+                        }
                     }
+                    // (Also what the recorder saw made by no call it watches:
+                    // the runtime's castable textures, `CreateCommittedResource3`.)
                     Place::BackBuffer {} => {
                         let p = D3D12_HEAP_PROPERTIES {
                             Type: D3D12_HEAP_TYPE_DEFAULT,
                             ..Default::default()
                         };
-                        self.device.CreateCommittedResource(
-                            &p,
-                            D3D12_HEAP_FLAG_NONE,
-                            &desc,
-                            D3D12_RESOURCE_STATE_COMMON,
-                            None,
-                            &mut made,
-                        )
+                        if let Some(t) = castable(&self.device, &p, D3D12_HEAP_FLAG_NONE, &desc, None) {
+                            made = Some(t);
+                            castables += 1;
+                            Ok(())
+                        } else {
+                            self.device.CreateCommittedResource(
+                                &p,
+                                D3D12_HEAP_FLAG_NONE,
+                                &desc,
+                                D3D12_RESOURCE_STATE_COMMON,
+                                None,
+                                &mut made,
+                            )
+                        }
                     }
                 }
             };
@@ -927,6 +970,11 @@ impl Player {
         }
         if failed > 0 {
             self.note(format!("{failed} resources could not be made again"));
+        }
+        if castables > 0 {
+            self.notes.push(format!(
+                "{castables} textures made castable to the 32-bit formats, as the runtime makes them (VICTORY_ALIAS_VIEW)"
+            ));
         }
         if buffers != Buffers::AsRecorded {
             self.notes.push(format!(
@@ -1244,7 +1292,15 @@ impl Player {
                 // SAFETY: plain creation.
                 unsafe { self.device.CreateDescriptorHeap(&d) }
             };
+            tracing::debug!(
+                heap = h.id,
+                kind = h.kind,
+                count = h.count,
+                versions = versions.len(),
+                "replay: making a descriptor heap and its versions"
+            );
             let cpu = make(D3D12_DESCRIPTOR_HEAP_FLAG_NONE)?;
+            self.still_there("making a descriptor heap the CPU sees")?;
             // SAFETY: slots of the heap just made; threads write other ones.
             unsafe {
                 let step = self.device.GetDescriptorHandleIncrementSize(kind) as usize;
@@ -1268,6 +1324,7 @@ impl Player {
                             .CopyDescriptorsSimple(1, at(first + i), at(*first), kind);
                     }
                 }
+                self.still_there("writing the views of a descriptor heap the CPU sees")?;
                 let mut all = Vec::new();
                 for changes in &versions {
                     let mine: Vec<&(u32, u32, Slot)> =
@@ -1309,8 +1366,13 @@ impl Player {
                             all.push(same);
                             continue;
                         }
-                        Err(e) => return Err(e.into()),
+                        Err(e) => {
+                            tracing::error!(version = all.len(), "replay: a version of the heap not made");
+                            self.still_there("making a version of a descriptor heap")?;
+                            return Err(e.into());
+                        }
                     };
+                    self.still_there("making a version of a descriptor heap")?;
                     self.device.CopyDescriptorsSimple(
                         h.count,
                         heap.GetCPUDescriptorHandleForHeapStart(),
@@ -2129,13 +2191,17 @@ impl Player {
         let mut batched = edit::Batched::default();
         let mut jobs = Vec::new();
         let mut scratches = Vec::new();
-        let (mut skipped, mut hashed, mut uavs, mut merged) = (0, 0, 0, 0);
+        let (mut skipped, mut hashed, mut uavs, mut merged, mut reads) = (0, 0, 0, 0, 0);
+        let mut census = [0u64; 7];
         let mut place = 0;
         let mut out = Vec::new();
         for s in &self.frame.submits {
             let mut lists = Vec::new();
             for &l in s.lists.iter().filter(|&&l| l != MISSING) {
                 let mut cmds = self.commands[l as usize].clone();
+                for (all, n) in census.iter_mut().zip(edit::barrier_census(&cmds)) {
+                    *all += n;
+                }
                 let here = place;
                 place += 1;
                 if o.only.is_some_and(|(from, to)| here < from || here > to) {
@@ -2185,6 +2251,10 @@ impl Player {
                     (cmds, n) = edit::no_uav_barriers(cmds);
                     uavs += n;
                 }
+                if o.read_states {
+                    (cmds, n) = edit::read_states(cmds);
+                    reads += n;
+                }
                 if o.merge_barriers {
                     (cmds, n) = edit::merge_barriers(cmds);
                     merged += n;
@@ -2222,6 +2292,15 @@ impl Player {
                 "--merge-barriers joined {merged} barrier calls to ones before them"
             ));
         }
+        if o.read_states {
+            report.notes.push(format!(
+                "--read-states left out {reads} moves between the shader read states"
+            ));
+        }
+        report.notes.push(format!(
+            "barriers of the frame as recorded: {} calls ({} between two commands that work), {} waits for every              shader write, {} waits on one resource, {} moves between read-only states, {} other moves, {} aliasing",
+            census[0], census[6], census[1], census[2], census[3], census[4], census[5]
+        ));
         out
     }
 
@@ -3520,6 +3599,113 @@ fn read_at(file: &File, mut to: &mut [u8], mut at: u64) -> std::io::Result<()> {
         at += n as u64;
     }
     Ok(())
+}
+
+/// A committed texture made castable to the typed 32-bit formats, as the
+/// runtime makes them (`resource::castable_texture`, `VICTORY_ALIAS_VIEW=1`):
+/// the title's views of another format of the family are then legal. The
+/// capture does not say which ones were, so every texture the runtime could
+/// have made so is (unordered access, no depth, one sample). None when not
+/// such a texture or the host refuses.
+fn castable(
+    device: &ID3D12Device,
+    heap: &D3D12_HEAP_PROPERTIES,
+    flags: D3D12_HEAP_FLAGS,
+    desc: &D3D12_RESOURCE_DESC,
+    clear: Option<*const D3D12_CLEAR_VALUE>,
+) -> Option<ID3D12Resource> {
+    let (device, d, formats) = castable_desc(device, desc)?;
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation into our out pointer; the list outlives it.
+    unsafe {
+        device.CreateCommittedResource3(
+            heap,
+            flags,
+            &d,
+            D3D12_BARRIER_LAYOUT_COMMON,
+            clear,
+            None::<&ID3D12ProtectedResourceSession>,
+            Some(&formats),
+            &mut made,
+        )
+    }
+    .inspect_err(|e| refused(e, desc))
+    .ok()?;
+    made
+}
+
+/// Says the first time the host refuses a castable texture.
+fn refused(e: &windows::core::Error, desc: &D3D12_RESOURCE_DESC) {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!(error = %e, format = desc.Format.0, "replay: a castable texture refused");
+    }
+}
+
+/// [`castable`] for a texture placed in a heap of ours.
+fn castable_placed(
+    device: &ID3D12Device,
+    heap: &ID3D12Heap,
+    offset: u64,
+    desc: &D3D12_RESOURCE_DESC,
+    clear: Option<*const D3D12_CLEAR_VALUE>,
+) -> Option<ID3D12Resource> {
+    let (device, d, formats) = castable_desc(device, desc)?;
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation into our out pointer; the list outlives it.
+    unsafe {
+        device.CreatePlacedResource2(
+            heap,
+            offset,
+            &d,
+            D3D12_BARRIER_LAYOUT_COMMON,
+            clear,
+            Some(&formats),
+            &mut made,
+        )
+    }
+    .inspect_err(|e| refused(e, desc))
+    .ok()?;
+    made
+}
+
+/// The description and format list of a texture [`castable`] makes so; None
+/// for any other (a buffer, depth, several samples, a format with no list).
+/// Unordered access is not asked for: the capture's 32-bit one-channel
+/// textures viewed in another format are not all marked so.
+fn castable_desc(
+    device: &ID3D12Device,
+    desc: &D3D12_RESOURCE_DESC,
+) -> Option<(ID3D12Device10, D3D12_RESOURCE_DESC1, Vec<DXGI_FORMAT>)> {
+    if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+        || desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0
+        || desc.SampleDesc.Count > 1
+        || !crate::resource::casting_support().1
+    {
+        return None;
+    }
+    let formats: Vec<DXGI_FORMAT> = crate::usage::castable_formats(desc.Format.0 as u32)
+        .into_iter()
+        .map(|f| DXGI_FORMAT(f as i32))
+        .collect();
+    if formats.is_empty() {
+        return None;
+    }
+    let device = device.cast::<ID3D12Device10>().ok()?;
+    let d = D3D12_RESOURCE_DESC1 {
+        Dimension: desc.Dimension,
+        Alignment: desc.Alignment,
+        Width: desc.Width,
+        Height: desc.Height,
+        DepthOrArraySize: desc.DepthOrArraySize,
+        MipLevels: desc.MipLevels,
+        Format: desc.Format,
+        SampleDesc: desc.SampleDesc,
+        Layout: desc.Layout,
+        Flags: desc.Flags,
+        SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
+    };
+    Some((device, d, formats))
 }
 
 fn make_device(frame: &Frame, debug: bool, breadcrumbs: bool) -> Result<(ID3D12Device, Option<ID3D12InfoQueue>)> {

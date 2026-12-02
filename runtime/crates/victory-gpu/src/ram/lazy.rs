@@ -184,8 +184,61 @@ pub fn commit(at: usize, len: usize) {
         // (Whole pages.)
         let from = from & !0xfff;
         let to = to.next_multiple_of(0x1000);
-        if let Some(n) = commit_reserved(from, to, protect) {
-            BOOKS[1].fetch_add(n as u64, Ordering::Relaxed);
+        match commit_reserved(from, to, protect) {
+            Some(n) => {
+                BOOKS[1].fetch_add(n as u64, Ordering::Relaxed);
+            }
+            None => {
+                // A kernel write into these pages will fail, and the title
+                // sees an error or loses its bytes: said, never silent.
+                static FAILED: AtomicU64 = AtomicU64::new(0);
+                let n = FAILED.fetch_add(1, Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    tracing::error!(n, at = format_args!("{from:#x}"), len = to - from, "lazy: a range could not be committed before a write into it");
+                }
+            }
+        }
+    }
+}
+
+/// Bytes of `[at, at + len)` that lie in lazy ranges and are still only
+/// reserved: what a write that does not fault (the kernel's) would fail on.
+/// Every entry point that announces such a write ([`commit`]'s callers) must
+/// leave this zero.
+pub(crate) fn uncommitted(at: usize, len: usize) -> usize {
+    use windows_sys::Win32::System::Memory::MEM_RESERVE;
+    if !ANY.load(Ordering::Acquire) || len == 0 {
+        return 0;
+    }
+    let end = at.saturating_add(len);
+    let parts: Vec<(usize, usize)> = {
+        let ranges = RANGES.read().unwrap_or_else(|e| e.into_inner());
+        ranges.range(..end).filter(|(_, (e, _))| *e > at).map(|(&s, &(e, _))| (s.max(at), e.min(end))).collect()
+    };
+    let mut bytes = 0;
+    for (from, to) in parts {
+        let mut p = from;
+        while p < to {
+            let Some(m) = query(p) else { break };
+            let run_end = (m.BaseAddress as usize + m.RegionSize).min(to);
+            if m.State == MEM_RESERVE {
+                bytes += run_end - p;
+            }
+            p = run_end.max(p + 1);
+        }
+    }
+    bytes
+}
+
+/// After an announced write's preparation: the range holds no reserved lazy
+/// page (debug builds stop here, release builds say it once).
+pub(crate) fn check_committed(who: &str, at: usize, len: usize) {
+    let left = uncommitted(at, len);
+    if left != 0 {
+        debug_assert!(false, "{who}: {left} bytes of [{at:#x}, +{len:#x}) are still reserved lazy pages");
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::error!(who, left, at = format_args!("{at:#x}"), len, "lazy: a write was announced but its range is not committed");
         }
     }
 }
@@ -297,6 +350,7 @@ mod tests {
     /// write's range is committed first; a free forgets it.
     #[test]
     fn a_lazy_range_is_committed_on_touch_and_by_the_kernels_writes() {
+        let _watch = crate::test_serial::watch();
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
@@ -329,6 +383,46 @@ mod tests {
         // Freed: forgotten.
         forget(at, 0);
         assert!(holding(&RANGES.read().unwrap(), at + 3 * CHUNK).is_none());
+        // SAFETY: our own reservation, whole.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// The class, not the instance: a write the kernel makes (here a
+    /// cross-process read into our own buffer) fails on a reserved lazy page
+    /// unless announced; every announcing entry point (`writing`,
+    /// `kernel_writing`, `landing`) leaves its range committed.
+    #[test]
+    fn every_announcement_of_a_write_that_does_not_fault_commits_its_range() {
+        let _watch = crate::test_serial::watch();
+        use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let source = [0x5au8; 64];
+        let kernel_write = |to: usize| {
+            let mut done = 0;
+            // SAFETY: the kernel writes 64 bytes at `to`, inside our reservation.
+            unsafe { ReadProcessMemory(GetCurrentProcess(), source.as_ptr().cast(), to as *mut _, source.len(), &mut done) != 0 }
+        };
+        let len = 8 * CHUNK;
+        // SAFETY: a reservation of our own.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert_ne!(at, 0);
+        reserved(at, len, PAGE_READWRITE);
+        assert_eq!(uncommitted(at, len), len);
+        assert!(!kernel_write(at + 5), "unannounced, the kernel's write fails on a reserved lazy page");
+        let entries: [(&str, Box<dyn Fn(usize)>); 3] = [
+            ("writing", Box::new(|p| crate::watch::writing(p, 64))),
+            ("kernel_writing", Box::new(|p| drop(crate::watch::kernel_writing(p, 64)))),
+            ("landing", Box::new(|p| crate::watch::landing(p, 64))),
+        ];
+        for (k, (who, announce)) in entries.iter().enumerate() {
+            let to = at + (1 + 2 * k) * CHUNK + 100;
+            assert_eq!(uncommitted(to, 64), 64, "{who}: reserved before");
+            announce(to);
+            assert_eq!(uncommitted(to, 64), 0, "{who}: committed by the announcement");
+            assert!(kernel_write(to), "{who}: the kernel's write goes in");
+        }
+        forget(at, 0);
         // SAFETY: our own reservation, whole.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }

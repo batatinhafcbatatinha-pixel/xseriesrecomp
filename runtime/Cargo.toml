@@ -77,3 +77,8 @@ debug = "line-tables-only"
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
+
+[profile.dev.package.victory-xlat]
+# The prototype's analyses (decision diagrams over a whole program) are offline tools:
+# unoptimised they take minutes on the largest programs.
+opt-level = 2

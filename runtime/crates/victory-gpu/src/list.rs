@@ -1149,6 +1149,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             };
             // SAFETY: an open list and live resources.
             crate::barriers::site!(BarTitleLegacy);
+            crate::work::add(crate::work::C::TitleBarrierCalls, 1);
             unsafe { list.barrier(host) };
         }
     }
@@ -1159,8 +1160,8 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 #[cfg(windows)]
 pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: u32) {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
-    if let Some((texture, before)) = list.transition(resource, state) {
-        let state = crate::host::legal_state(texture, state);
+    if let Some((texture, before, after)) = list.transition_reads(resource, state) {
+        let state = if crate::work::reducing() { after } else { crate::host::legal_state(texture, state) };
         let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
         // SAFETY: an open list and a live texture.
         crate::barriers::site!(BarEnsureState);
@@ -1177,8 +1178,8 @@ pub(crate) fn ensure_states(list: &crate::host::HostList, wanted: impl Iterator<
     let mut seen = 0u64;
     for (resource, state) in wanted {
         seen += 1;
-        if let Some((texture, before)) = list.transition(resource, state) {
-            let state = crate::host::legal_state(texture, state);
+        if let Some((texture, before, after)) = list.transition_reads(resource, state) {
+            let state = if crate::work::reducing() { after } else { crate::host::legal_state(texture, state) };
             barriers.push(crate::host::transition(texture, State(before as i32), State(state as i32)));
         }
     }
@@ -2552,8 +2553,11 @@ fn barrier_group_names(this: This, count: u32, names: Option<&[u64]>, groups: *c
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         with_state(this, |_, state| state.synced());
+        crate::work::add(crate::work::C::TitleBarrierCalls, 1);
         // `VICTORY_BARRIERS=native`: the title's own sync and access.
         if let Some(waited_all) = crate::barriers::record(list, count, groups) {
+            // (enhanced barriers: counted as one call, not by kind)
+            crate::work::add(crate::work::C::BarrierCalls, 1);
             crate::barriers::site!(BarGroupsNative);
             if waited_all {
                 with_state(this, |_, state| state.waited());

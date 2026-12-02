@@ -1,0 +1,23 @@
+[package]
+name = "victory-xlat"
+description = "Prototype translator: console shader code to an own semantic SSA IR, analyses, then target code."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+victory-shader = { workspace = true }
+
+
+[features]
+# The old translator's host harness (D3D12 device, dispatch and read-back): for the tools
+# and tests that run both translations of one program.
+host = ["victory-shader/host"]
+
+[dev-dependencies]
+victory-shader = { workspace = true, features = ["host"] }
+
+[lints]
+workspace = true

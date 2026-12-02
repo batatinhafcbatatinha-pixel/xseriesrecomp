@@ -632,6 +632,14 @@ pub(crate) fn shared(this: crate::object::This, view: Option<u32>) -> Option<(cr
     Some((source, format))
 }
 
+/// `VICTORY_ALIAS_VIEW=1`: whether the shader view of title texture `this`
+/// described by `desc` is a view of the texture the host writes in its memory
+/// ([`shared`]): the passes that fill title textures leave it alone (its own
+/// host copy is never read, so it is not made, uploaded or staged).
+pub(crate) fn shared_view(this: crate::object::This, desc: Option<&[u32; 10]>) -> bool {
+    alias_view() && shared(this, desc.map(|d| crate::resource::pc_format(d[0]))).is_some()
+}
+
 /// Uses of shared views since the start ([`shared`]: slots made, reads recorded).
 static SHARED: AtomicU64 = AtomicU64::new(0);
 

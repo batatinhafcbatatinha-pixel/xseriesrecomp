@@ -731,7 +731,7 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
 }
 
 /// A root argument for [`Host::draw`].
-#[cfg(test)]
+#[cfg(any(test, feature = "host"))]
 pub enum Root {
     Constants(Vec<u32>),
     /// A table starting at this heap index.
@@ -745,10 +745,13 @@ pub enum Root {
         srv: bool,
         data: Vec<u32>,
     },
+    /// A root UAV over a raw buffer of these dwords, zeroed ([`Host::dispatch`] only); read
+    /// back after the heap's UAVs, in the order of the root arguments.
+    Uav(u32),
 }
 
 /// Bindings for [`Host::draw`]: root arguments and the heap contents.
-#[cfg(test)]
+#[cfg(any(test, feature = "host"))]
 pub struct Draw<'a> {
     pub roots: Vec<(u32, Root)>,
     /// RGBA32F textures (width, height, texels) at view-heap indices 0..
@@ -763,7 +766,7 @@ pub struct Draw<'a> {
     pub mesh_groups: u32,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "host"))]
 impl Host {
     /// Draws one triangle into an RGBA32F target and returns its texels.
     pub fn draw(
@@ -982,7 +985,7 @@ impl Host {
                         at.ptr += (index * size) as u64;
                         list.SetGraphicsRootDescriptorTable(*param, at);
                     }
-                    Root::View { .. } => return Err("root views in a draw".into()),
+                    Root::View { .. } | Root::Uav(_) => return Err("root views in a draw".into()),
                 }
             }
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
@@ -1083,7 +1086,7 @@ impl Host {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "host"))]
 fn transition(
     r: &ID3D12Resource,
     before: D3D12_RESOURCE_STATES,
@@ -1105,7 +1108,7 @@ fn transition(
 }
 
 /// A view in the heap for [`Host::dispatch`].
-#[cfg(test)]
+#[cfg(any(test, feature = "host"))]
 pub enum View<'a> {
     /// An RGBA32F texture SRV (width, height, texels).
     Texture(u32, u32, &'a [[f32; 4]]),
@@ -1115,6 +1118,8 @@ pub enum View<'a> {
     Texture3D(u32, u32, u32, &'a [[f32; 4]]),
     /// A raw buffer UAV of this many dwords, zeroed.
     RawUav(u32),
+    /// A raw buffer UAV holding these dwords.
+    RawUavData(&'a [u32]),
     /// An RGBA32F texture UAV (width, height), zeroed.
     TextureUav(u32, u32),
     /// An R32_UINT texture UAV (width, height), zeroed (atomics).
@@ -1134,7 +1139,7 @@ pub enum View<'a> {
 }
 
 /// How [`View::Buffer`] is viewed.
-#[cfg(test)]
+#[cfg(any(test, feature = "host"))]
 #[derive(Clone, Copy)]
 pub enum Stride {
     Raw,
@@ -1148,7 +1153,7 @@ pub enum Stride {
 
 /// Bindings for [`Host::dispatch`]: root arguments, the view heap in order,
 /// the sampler heap, and the group counts.
-#[cfg(test)]
+#[cfg(any(test, feature = "host"))]
 pub struct Dispatch<'a> {
     pub roots: Vec<(u32, Root)>,
     pub views: &'a [View<'a>],
@@ -1156,7 +1161,7 @@ pub struct Dispatch<'a> {
     pub groups: [u32; 3],
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "host"))]
 impl Host {
     /// Runs a compute pipeline and returns each UAV's contents in heap
     /// order (texels as float bits, row by row).
@@ -1444,6 +1449,41 @@ impl Host {
                         )?;
                         uavs.push((b, None, n, rb));
                     }
+                    View::RawUavData(data) => {
+                        let n = data.len() as u32;
+                        let bytes = u64::from(n) * 4;
+                        let b = make(
+                            D3D12_HEAP_TYPE_DEFAULT,
+                            &buffer(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )?;
+                        let up = upload(data)?;
+                        list.CopyBufferRegion(&b, 0, &up, 0, bytes);
+                        list.ResourceBarrier(&[transition(
+                            &b,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        )]);
+                        keep.push(up);
+                        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                            Format: DXGI_FORMAT_R32_TYPELESS,
+                            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                                Buffer: D3D12_BUFFER_UAV {
+                                    NumElements: n,
+                                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                                    ..Default::default()
+                                },
+                            },
+                        };
+                        dev.CreateUnorderedAccessView(&b, None, Some(&desc), at);
+                        let rb = make(
+                            D3D12_HEAP_TYPE_READBACK,
+                            &buffer(bytes, D3D12_RESOURCE_FLAG_NONE),
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )?;
+                        uavs.push((b, None, n, rb));
+                    }
                     View::TypedUav {
                         data,
                         format,
@@ -1583,6 +1623,7 @@ impl Host {
             }
             list.SetDescriptorHeaps(&[Some(views.clone()), Some(samplers.clone())]);
             list.SetComputeRootSignature(root);
+            let mut root_uavs = Vec::new();
             for (param, arg) in &d.roots {
                 match arg {
                     Root::Constants(data) => list.SetComputeRoot32BitConstants(
@@ -1611,8 +1652,24 @@ impl Host {
                         }
                         keep.push(b);
                     }
+                    Root::Uav(n) => {
+                        let bytes = u64::from(*n) * 4;
+                        let b = make(
+                            D3D12_HEAP_TYPE_DEFAULT,
+                            &buffer(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        )?;
+                        list.SetComputeRootUnorderedAccessView(*param, b.GetGPUVirtualAddress());
+                        let rb = make(
+                            D3D12_HEAP_TYPE_READBACK,
+                            &buffer(bytes, D3D12_RESOURCE_FLAG_NONE),
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )?;
+                        root_uavs.push((b, None, *n, rb));
+                    }
                 }
             }
+            uavs.extend(root_uavs);
             let [x, y, z] = d.groups;
             list.Dispatch(x, y, z);
             for (r, size, n, rb) in &uavs {

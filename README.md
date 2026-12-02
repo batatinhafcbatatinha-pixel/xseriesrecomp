@@ -44,19 +44,20 @@ More detail: [docs/STRUCTURE.md](docs/STRUCTURE.md) (the tree), [docs/ARCHITECTU
 ## Measurements
 
 Branch `development` as it is here (its defaults on: adaptive memory, commit on first touch, shared texture
-views), measured on 2026-12-01: two runs of one test scene, no frame generation, one PC (Ryzen 5 3600, 16 GB,
+views), measured on 2026-12-02: two runs of one test scene, no frame generation, one PC (Ryzen 5 3600, 16 GB,
 RTX 3050 Laptop 8 GB). `main` has its own table.
 
 | Measure | Value |
 |---|---|
-| Frame time | 120 ms (runs: 123, 118) |
-| FPS (no frame generation) | 8.3 |
-| CPU use | 72% |
-| GPU use | 88% |
-| RAM (process) | 14.4 GB (runs: 14.2, 14.6) |
-| VRAM | 6.5 GB (runs: 6.3, 6.7) |
+| Frame time | 117 ms (runs: 120.5, 113.0; mean of the last 120 s) |
+| FPS (no frame generation) | 8.6 |
+| CPU use | 70% |
+| GPU use | 87% |
+| RAM (process) | 14.3 GB (runs: 14.2, 14.4) |
+| VRAM | 6.8 GB (runs: 6.7, 6.9) |
 
-Frame time varies about 3 ms from run to run.
+Frame time varies about 4 ms from run to run. With `VICTORY_FILE_BUFFERED=1` (off by default) the
+first scene comes about 120 s sooner; the frame time in it is the same (runs: 119.0, 118.5).
 
 ## Legal
 

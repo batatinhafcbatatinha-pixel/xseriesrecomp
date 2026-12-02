@@ -675,3 +675,37 @@ The local picture and performance effect requires a leader-run comparison.
 | `VICTORY_PORT_DESCRIPTORS_CHECK` | 16 | Pages the fallback looks at per frame; `0` does not ask the write watch at all. Read only when the port is on. | `gpu/port_descriptors.rs` `check_budget` |
 | `VICTORY_PRESET_PROBE` | off | `1`: log one line per distinct small package-file read (up to 2000), with the raw and output byte heads and whether two four-byte values occur in the output. Read once. | `hle/modules/dstorage.rs` `preset_probe` |
 | `VICTORY_FRAME_STALL` | off | Positive milliseconds without a new frame: warn at most twice with the frame number, time stood, the host queue's signalled and reached fence values, held locks and removal context, then have cdb write every thread's stack to `VICTORY_STALL_STACKS_DIR` (`victory-frame-stall-<n>.txt`). `VICTORY_STALL_CDB` chooses the debugger; both default to the temporary folder and the Windows SDK's `cdb.exe`. | `gpu/host.rs` `frame_stall_watch` |
+
+## Switches added from 2026-12-01 to 2026-12-02
+
+All off by default; the paths of before are kept bit for bit while they are off.
+
+| Name | Default | What it does | Read in |
+|---|---|---|---|
+| `VICTORY_READ_STATS` | off | `1`: a line every 10 s with the title's `ReadFile` calls (how many, how many overlapped, bytes, time inside the calls, sizes), and the flags of the files it opens. | `hle/modules/files.rs` |
+| `VICTORY_FILE_BUFFERED` | off | `1`: read-only opens drop `FILE_FLAG_NO_BUFFERING`, so the title's many small reads come from the system's file cache (loading: ~1.05 -> ~0.05 ms a read; measured ~120 s less to the first scene). | `hle/modules/files.rs` |
+| `VICTORY_READ_AHEAD` | 0 (at most 64) | MiB read ahead into the system's file cache after each title read. | `hle/modules/files.rs` |
+| `VICTORY_INPUT_TRACE` | off | `1`: a line whenever a host XInput slot answers differently (connected, buttons, left stick). | `hle/modules/gameinput.rs` |
+| `VICTORY_FRAME_TIMES` | none | A file path: one line per presented frame with its time and the submission totals. | `gpu/frametimes.rs` |
+| `VICTORY_COHERENCE_CHECK` | 0 | `N`: every N frames, compares a sample of the host copies of title memory with title memory where the runtime decided nothing changed; only differences seen twice are reported (`coherence check: ...` line). | `gpu/coherence.rs` |
+| `VICTORY_GPU_WORK` | 0 | `1`: one line per frame-rate line with the card's work by kind (the title's dispatches and indirect executions, the layer's own dispatches by site, barriers by kind). `2`: also moves a texture a list only reads to both read states at once instead of a transition per change of reader. | `gpu/work.rs` |
+| `VICTORY_ADAPTIVE_TIMING` | off (on in diag) | `1`: the adaptive copy policy's counters and clocks in a release build. | `gpu/adapt.rs` |
+| `VICTORY_MEM_CENSUS` | off | `1`: the memory census by owner (its own switch, no longer part of `VICTORY_RAM`). | `core/memory_census.rs` |
+| `VICTORY_RAM_GIVE` | off | `1`: from the census thread, pages only our views of the title's sections hold are given back to the system (`VirtualUnlock`); not part of `VICTORY_RAM=2`. | `gpu/ram/give.rs` |
+| `VICTORY_RAM_GIVE_S` | 30 (5..3600) | Seconds between those passes. | `gpu/ram/give.rs` |
+| `VICTORY_RAM_COMMIT_NEED_MB` | 17000 | Once at start: warns when the PC's commit left is below this (allocations may fail while loading). | `gpu/ram/sys.rs` `warn_commit_once` |
+| `VICTORY_GPU_MEM` | off | **translation** `1`: title memory reads in shaders take the card-side forms (page-directory reads with an extra page, repeated reads reused); `victory-gpu` ranks the card windows by binds. | `shader/emit/mod.rs` `gpu_mem` |
+| `VICTORY_SHADER_CONST_FLOAT` | off | **translation** `1`: max/min against constants and medians between ordered constants skip the code that orders -0 and +0 where it cannot change the result (same bits). | `shader/emit/mod.rs` `const_float` |
+| `VICTORY_SHADER_PIPE` | off | **translation** `1`: the IR passes (chains, hoisting, float joins, dead code); every form exact. | `shader/ir/opt.rs` |
+| `VICTORY_WAVE_EXCHANGE` | off | **translation** `1`: exchanges between the two halves of a 64-lane wave in the shorter form (`lower::Lower::exchange_halves`); the same values. | `shader/emit/mod.rs` |
+| `VICTORY_WAVE_FORM` | off | **translation** `1`: a program's lowering is chosen by what it needs of the 64-lane wave, not by what it was compiled for. | `shader/emit/wave_form.rs` |
+| `VICTORY_SHADER_PROVEN` | off | **translation** `1`: forms proven equal by the `victory-xlat` prototype. Measured on the card by replay (2026-12-02): no gain. | `shader/emit/proven.rs` |
+
+The title's `QueryPerformanceCounter` is served by the runtime (`hle/modules/clock.rs`, `gpu/title_clock.rs`): the
+host's counter, except while the frame recorder holds the title (`VICTORY_RECORD`), when it runs 100 times slower so
+the title's 30 s watchdog does not end the process during a capture.
+
+Test-only (shader corpus tests in `shader/emit/corpus_tests.rs`, `bitcode/census.rs`, `victory-xlat/tests`):
+`VICTORY_CORPUS_DUMP`, `VICTORY_CORPUS_FILES`, `VICTORY_CORPUS_LIMIT`, `VICTORY_CORPUS_ONE`, `VICTORY_CORPUS_PAUSE`,
+`VICTORY_CORPUS_TOP`, `VICTORY_CORPUS_WAVE`, `VICTORY_CHAIN_TRACE`, `VICTORY_XLAT_GPU`, and `VICTORY_BANNED_WORDS`
+(`tools/validate` tests: a local file of words the route files must not contain).
