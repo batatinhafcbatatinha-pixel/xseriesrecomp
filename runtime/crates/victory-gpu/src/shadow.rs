@@ -3825,6 +3825,60 @@ fn land_echo() -> bool {
 /// bytes a landing was noted in that were the title's too.
 pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// `VICTORY_UNWATCHED_DIFF=1`: a copy in the card's memory whose title memory
+/// nobody tells us about (no write watch, no guards: the host heap's blocks
+/// the title asks for, above 2^40) is not copied in and sent up whole at each
+/// refresh: it is compared 4 KiB at a time with the CPU's side and only the
+/// pages that differ are taken and sent. A landing puts the same bytes in
+/// both, so what the card wrote does not go back up; a title write differs
+/// and goes up. Run 777: 21 MB copied whole twice a frame and sent up, the
+/// card fetching it back every frame. Watching that memory instead
+/// (`VICTORY_ALLOC_WATCH`) made the submitting thread wait for the card
+/// (run 784, +30 ms). Off by default.
+pub(crate) fn unwatched_diff() -> bool {
+    crate::asked_for!("VICTORY_UNWATCHED_DIFF")
+}
+
+/// Since the last frame-rate line: bytes [`unwatched_diff`] compared, and
+/// bytes of them that differed and went up.
+pub(crate) static UNWATCHED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `VICTORY_LAND_ECHO_CARD=1`: [`land_echo`] for copies with no CPU side
+/// ([`Shadow::cpu_less`]), which have nothing to compare a landing with. When
+/// what shaders wrote is put into title memory, each whole 4 KiB page put
+/// there is noted with a 128-bit hash of what it then holds; when a refresh
+/// later finds the page written, the page is hashed again and, where it is
+/// the same, it is what the card already holds and nothing of it goes up.
+/// A page the title wrote since differs and goes up as before, as does every
+/// page in part, or not noted. Run 777: one copy of 21 MB went down and all
+/// of it back up every frame (322 pieces both ways, ~7 ms of the CPU's
+/// copies, 3.3 ms on the card).
+pub(crate) fn land_echo_card() -> bool {
+    crate::asked_for!("VICTORY_LAND_ECHO_CARD")
+}
+
+/// Hashes of pages a landing put into title memory, by copy (its id, let go
+/// with it) and page (title address / 4 KiB): [`land_echo_card`].
+static LANDED: std::sync::LazyLock<Mutex<std::collections::HashMap<u64, std::collections::HashMap<u64, [u64; 2]>>>> =
+    std::sync::LazyLock::new(Mutex::default);
+
+/// 128 bits of a 4 KiB page: two lanes of multiply-xorshift over its
+/// eight-byte words, each lane with its own constant and order.
+fn page_hash(page: &[u8]) -> [u64; 2] {
+    let (mut a, mut b) = (0x9E37_79B9_7F4A_7C15u64, 0xC2B2_AE3D_27D4_EB4Fu64);
+    for (i, w) in page.chunks_exact(8).enumerate() {
+        let w = u64::from_le_bytes(w.try_into().unwrap_or_default());
+        a = (a ^ w).wrapping_mul(0xFF51_AFD7_ED55_8CCD).rotate_left(29);
+        b = b.wrapping_add(w ^ (i as u64)).wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+        b ^= b >> 31;
+    }
+    [a ^ (a >> 33), b ^ (b >> 29)]
+}
+
+/// Since the last frame-rate line: bytes [`land_echo_card`] left on the card,
+/// and bytes it hashed that went up after all.
+pub(crate) static ECHO_CARD: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Title memory the title asked for write-combined (the console's 0x400
 /// protection bit), as `[start, end)` ([`title_memory_write_combined`]).
 static WRITE_COMBINED: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
@@ -4454,6 +4508,9 @@ impl Drop for Shadow {
         // piece down first. A piece holds this copy alive, so normally there
         // is none left to find here; the call is the safety net.
         crate::host::lazy_land::gone(self.id());
+        if land_echo_card() {
+            LANDED.lock().unwrap_or_else(|e| e.into_inner()).remove(&(self.id() as u64));
+        }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
         if self.kept.get_mut().unwrap_or_else(|e| e.into_inner()).1 {
@@ -4708,6 +4765,28 @@ impl Stamp {
             && (self.known || self.ahead == ahead)
             && self.from <= from
             && to <= self.to
+    }
+}
+
+#[cfg(test)]
+mod land_echo_card_tests {
+    #[test]
+    fn a_page_hash_sees_one_changed_byte_and_word_order() {
+        let mut page = vec![0u8; super::KERNEL_PAGE];
+        for (i, b) in page.iter_mut().enumerate() {
+            *b = (i * 7) as u8;
+        }
+        let was = super::page_hash(&page);
+        assert_eq!(was, super::page_hash(&page));
+        for at in [0, 9, 2047, 4095] {
+            let mut other = page.clone();
+            other[at] ^= 1;
+            assert_ne!(was, super::page_hash(&other), "byte {at}");
+        }
+        let mut swapped = page.clone();
+        swapped.copy_within(0..8, 8);
+        swapped[..8].copy_from_slice(&page[8..16]);
+        assert_ne!(was, super::page_hash(&swapped));
     }
 }
 
@@ -6962,6 +7041,12 @@ impl Shadow {
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        if unwatched_diff() && self.card.is_some() && !self.cpu().is_null() && !crate::host::upcheck::on() {
+            let copied = self.copy_differing(from, to);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
+            return copied;
+        }
         self.copy(from, to);
         #[cfg(feature = "diagnostics")]
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
@@ -7351,11 +7436,82 @@ impl Shadow {
         if from >= to {
             return 0;
         }
+        if land_echo_card() && self.landing.load(Ordering::Acquire) && !crate::host::upcheck::on() {
+            for (a, b) in self.not_landed_alone(from, to) {
+                self.changed(a - start, b - start);
+                self.card_changed(a - start, b - start);
+            }
+            NO_CPU[0].fetch_add((to - from) as u64, Ordering::Relaxed);
+            NO_CPU[1].fetch_add(1, Ordering::Relaxed);
+            return to - from;
+        }
         self.changed(from - start, to - start);
         self.card_changed(from - start, to - start);
         NO_CPU[0].fetch_add((to - from) as u64, Ordering::Relaxed);
         NO_CPU[1].fetch_add(1, Ordering::Relaxed);
         to - from
+    }
+
+    /// [`land_echo_card`]: the hashes of the whole 4 KiB pages a landing put
+    /// into title memory: of the bytes fetched (`fetched`, from offset `lo`),
+    /// not of title memory, so a write of the title's during the landing makes
+    /// the page differ and go up. `parts`: what was put, relative to `lo`; a
+    /// page not wholly inside one part is not noted.
+    fn hash_landed(&self, lo: usize, fetched: &[u8], parts: &[(usize, usize)]) {
+        let base = self.start as usize + lo;
+        let mut found = Vec::new();
+        for &(a, b) in parts {
+            let first = (base + a).div_ceil(KERNEL_PAGE);
+            let end = (base + b) / KERNEL_PAGE;
+            for p in first..end {
+                let at = p * KERNEL_PAGE - base;
+                if let Some(bytes) = fetched.get(at..at + KERNEL_PAGE) {
+                    found.push((p as u64, page_hash(bytes)));
+                }
+            }
+        }
+        if found.is_empty() {
+            return;
+        }
+        let mut all = LANDED.lock().unwrap_or_else(|e| e.into_inner());
+        all.entry(self.id() as u64).or_default().extend(found);
+    }
+
+    /// [`land_echo_card`]: of title memory `[from, to)`, the runs that are
+    /// not pages a landing left as they are (those go up); pages found the
+    /// same are taken out of the notes and stay as the card has them.
+    fn not_landed_alone(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        let mut push = |a: usize, b: usize, out: &mut Vec<(usize, usize)>| match out.last_mut() {
+            Some(last) if last.1 == a => last.1 = b,
+            _ => out.push((a, b)),
+        };
+        let mut all = LANDED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mine) = all.get_mut(&(self.id() as u64)).filter(|m| !m.is_empty()) else {
+            return vec![(from, to)];
+        };
+        let mut page = [0u8; KERNEL_PAGE];
+        let (mut left, mut sent) = (0u64, 0u64);
+        let mut at = from;
+        while at < to {
+            let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
+            let whole = next - at == KERNEL_PAGE;
+            let noted = if whole { mine.remove(&((at / KERNEL_PAGE) as u64)) } else { None };
+            match noted {
+                Some(was) if crate::host::read_into(at as *const u8, &mut page) && page_hash(&page) == was => {
+                    left += KERNEL_PAGE as u64;
+                }
+                Some(_) => {
+                    sent += KERNEL_PAGE as u64;
+                    push(at, next, &mut out);
+                }
+                None => push(at, next, &mut out),
+            }
+            at = next;
+        }
+        ECHO_CARD[0].fetch_add(left, Ordering::Relaxed);
+        ECHO_CARD[1].fetch_add(sent, Ordering::Relaxed);
+        out
     }
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
@@ -7480,6 +7636,60 @@ impl Shadow {
     }
 
     /// Copies the whole of `[from, to)`, cut to the buffer, into the copy.
+    /// [`unwatched_diff`]: of memory nobody tells us about, `[from, to)` is
+    /// read 4 KiB at a time and compared with the CPU's side; only pages that
+    /// differ are copied in and go up. Returns the bytes that differed.
+    fn copy_differing(&self, from: usize, to: usize) -> usize {
+        thread_local! {
+            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (from.max(start), to.min(end));
+        if from >= to {
+            return 0;
+        }
+        // Read in pieces of 256 KiB (a copy that small would go through the
+        // kernel 4 KiB at a time), compared page by page.
+        const PIECE: usize = 256 << 10;
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        TITLE.with_borrow_mut(|title| {
+            title.resize(PIECE, 0);
+            let mut at = from;
+            while at < to {
+                let end = ((at / PIECE + 1) * PIECE).min(to);
+                let piece = &mut title[..end - at];
+                // (Pages that are not there read as zeros.)
+                crate::host::copy_mapped(piece.as_mut_ptr(), at as *const u8, end - at, false);
+                let mut page = at;
+                while page < end {
+                    let next = ((page / KERNEL_PAGE + 1) * KERNEL_PAGE).min(end);
+                    let now = &piece[page - at..next - at];
+                    // SAFETY: inside the mapping of the CPU side; the parts of a
+                    // refresh lie apart, as in `take`.
+                    let held = unsafe { std::slice::from_raw_parts_mut(self.cpu().add(page - start), next - page) };
+                    if held != now {
+                        held.copy_from_slice(now);
+                        match runs.last_mut() {
+                            Some(last) if last.1 == page => last.1 = next,
+                            _ => runs.push((page, next)),
+                        }
+                    }
+                    page = next;
+                }
+                at = end;
+            }
+        });
+        let mut copied = 0;
+        for (a, b) in runs {
+            self.changed(a - start, b - start);
+            self.card_changed(a - start, b - start);
+            copied += b - a;
+        }
+        UNWATCHED[0].fetch_add((to - from) as u64, Ordering::Relaxed);
+        UNWATCHED[1].fetch_add(copied as u64, Ordering::Relaxed);
+        copied
+    }
+
     fn copy_whole(&self, from: usize, to: usize) -> usize {
         if self.cpu_less() {
             return self.note_without_cpu(from, to);
@@ -7960,6 +8170,11 @@ impl Shadow {
             self.walls_merged(hi - lo, merged as usize);
             if merged > 0 {
                 self.note_landing(lo, hi);
+                if self.cpu_less() && land_echo_card() {
+                    // SAFETY: the caller's: `now` holds `[lo, hi)` as fetched.
+                    let fetched = unsafe { std::slice::from_raw_parts(now as *const u8, hi - lo) };
+                    self.hash_landed(lo, fetched, &parts);
+                }
             }
             put += merged;
         }

@@ -841,10 +841,11 @@ pub(crate) fn ask(first: usize, last: usize, raw: Raw) -> Option<Vec<(usize, u16
 fn ask_timed(first: usize, last: usize, raw: Raw) -> Option<Vec<(usize, u16)>> {
     let runs = if any_armed(first, last) { hot_runs(first, last) } else { vec![(first, last)] };
     let mut pages = Vec::new();
-    let mut asked = 0;
-    for &(a, b) in &runs {
+    let asked: usize = runs.iter().map(|&(a, b)| b - a).sum();
+    // The calls: the hot runs, or with `VICTORY_ASK_MERGE` those apart by a
+    // few read-only blocks together.
+    for (a, b) in merge_runs(&runs, merge_gap()) {
         pages.extend(raw(a, b)?);
-        asked += b - a;
     }
     add(C::Asked, (asked * BLOCK) as u64);
     let skipped = last - first - asked;
@@ -869,6 +870,52 @@ fn ask_timed(first: usize, last: usize, raw: Raw) -> Option<Vec<(usize, u16)>> {
         }
     }
     Some(merged)
+}
+
+/// The most read-only blocks between two hot runs that one asking of the
+/// kernel goes across (`VICTORY_ASK_MERGE=<blocks>`; 0, no merging, unless
+/// set; read once).
+///
+/// A call that resets written pages costs 30-70 microseconds
+/// ([`crate::watch`]'s `AHEAD_GAP`), and the submitting thread made some 340
+/// of them a frame (21 ms, "kernel askings" of the adaptive line), one for
+/// each hot run, the read-only blocks among the hot ones splitting a range
+/// the kernel would answer whole. With the switch the runs a gap of at most
+/// that many blocks apart are asked in one call that crosses the gap.
+///
+/// Why nothing is missed: the call covers more, never less, than the hot
+/// runs, and what it finds in a read-only block (nothing, but for a write
+/// nobody told of) goes in the journal as written like any other page: a
+/// copy is made of it, never kept from it. The blocks' classes are brought
+/// up to date from the hot runs as before ([`settle`]). The range of the
+/// call lies inside the range the caller asked, which is one write-watched
+/// reservation as it was without adaptive classes. What can cost: the
+/// kernel walks the gap's pages too, if its time is by the pages and not by
+/// the call.
+fn merge_gap() -> usize {
+    #[cfg(test)]
+    if MERGE_IN_TEST.get() != 0 {
+        return MERGE_IN_TEST.get();
+    }
+    static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| std::env::var("VICTORY_ASK_MERGE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+#[cfg(test)]
+thread_local! {
+    static MERGE_IN_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `runs` (in order, apart) with those at most `gap` blocks apart joined.
+fn merge_runs(runs: &[(usize, usize)], gap: usize) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(runs.len());
+    for &(a, b) in runs {
+        match out.last_mut() {
+            Some(last) if gap > 0 && a - last.1 <= gap => last.1 = b,
+            _ => out.push((a, b)),
+        }
+    }
+    out
 }
 
 /// The runs of `[first, last)` between `hot` runs.

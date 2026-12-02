@@ -1069,10 +1069,23 @@ pub(crate) fn ask_guards_flush(ranges: &[(usize, usize)]) {
     // `guard`), merged where they touch, and what is not yet known clean.
     let mut merged: Vec<(usize, usize)> = Vec::new();
     let mut unsure: Vec<(usize, Vec<usize>)> = Vec::new();
+    // `VICTORY_GUARD_BATCH_OPEN`: a range whose first block is open (the
+    // title wrote it, a fault opened it, nothing guarded it again yet) is
+    // view memory as well when Windows says so, as `guard` asks it of a
+    // range it does not know. Asked here with no lock held.
+    let open_views: Vec<bool> = if guard_batch_open() {
+        pieces.iter().map(|&(first, last)| !PROTECTED.any(first, first + 1) && is_view(first * BLOCK, last * BLOCK)).collect()
+    } else {
+        Vec::new()
+    };
     {
         let g = guards_timed();
-        for &(first, last) in &pieces {
-            if !(PROTECTED.any(first, first + 1) || g.protected.contains(first) || g.absent.contains(first)) {
+        for (i, &(first, last)) in pieces.iter().enumerate() {
+            if !(PROTECTED.any(first, first + 1)
+                || g.protected.contains(first)
+                || g.absent.contains(first)
+                || open_views.get(i).copied().unwrap_or(false))
+            {
                 continue;
             }
             match merged.last_mut() {
@@ -2966,6 +2979,43 @@ pub(crate) fn guard_batch_on() -> bool {
 
 /// Runs of blocks made read-only in one hold of the lock by a batch.
 const BATCH_RUNS: usize = 128;
+
+/// Whether a flush's batched asking of the guards ([`ask_guards_flush`]) also
+/// takes the ranges whose first block is open view memory
+/// (`VICTORY_GUARD_BATCH_OPEN=1`; off unless exactly `1`, read once; needs
+/// `VICTORY_GUARD_BATCH=1`).
+///
+/// The batch took a range only if its first block was read-only by our hand
+/// or noted absent. A range whose first block the title wrote since (a fault
+/// opened it, and nobody has guarded it again) was left to the update of its
+/// copy, which asked the guards by itself on a helper thread
+/// ([`guard`]): the ranges with something to copy, 73 to 196 askings a frame
+/// at 140-180 microseconds each, waiting behind each other for the guards'
+/// lock (139 to 193 waits, 15 to 42 ms a frame of all threads' time, and
+/// 152 ms of asking inside updates in a frame that took 222 ms to prepare).
+/// With the switch the batch asks `guard`'s own question of such a range (is
+/// it view memory, [`is_view`]), takes it in the same pass with the others,
+/// and the updates answer from the journal.
+///
+/// What it does not change: what an asking of the guards answers and does
+/// ([`written_blocks`], [`protect_written`], the notes in the journal) is
+/// the same code `guard` runs for the range; only the thread and the moment
+/// differ, and a write after the batch is seen by the next asking as with
+/// `VICTORY_GUARD_BATCH`. A range that is not view memory is left as before.
+/// How a picture could break: as `VICTORY_GUARD_BATCH`'s own.
+pub(crate) fn guard_batch_open() -> bool {
+    #[cfg(test)]
+    if BATCH_OPEN_IN_TEST.get() {
+        return true;
+    }
+    crate::asked_for!("VICTORY_GUARD_BATCH_OPEN")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`guard_batch_open`], for this thread's calls.
+    static BATCH_OPEN_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// Whether blocks the title writes at every refresh are left open
 /// (`VICTORY_GUARD_LAZY=1`; off unless exactly `1`, read once).
@@ -5567,6 +5617,44 @@ mod tests {
                 },
             )
         };
+    }
+
+    /// A flush's batched asking of the guards leaves a range whose first
+    /// block the title has opened to the copy's update, unless
+    /// `VICTORY_GUARD_BATCH_OPEN` takes it too; taken, the open block is told
+    /// written and guarded again, as `guard` does it.
+    #[test]
+    fn the_guards_batch_takes_a_range_whose_first_block_is_open_when_asked_to() {
+        let _watch = crate::test_serial::watch();
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile};
+        // SAFETY: a pagefile section of three blocks, mapped read-write.
+        let view = unsafe {
+            let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, (3 * BLOCK) as u32, std::ptr::null());
+            assert!(!section.is_null());
+            MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 3 * BLOCK).Value as usize
+        };
+        assert_ne!(view, 0);
+        let first = view / BLOCK;
+        let range = [(view, view + 3 * BLOCK)];
+        for open_too in [false, true] {
+            assert!(guard(view, view + 3 * BLOCK).is_some());
+            // The title writes the first block: opened, told written.
+            writing(view + 100, 13);
+            assert!(!guards().protected.contains(first));
+            BATCH_OPEN_IN_TEST.set(open_too);
+            ask_guards_flush(&range);
+            BATCH_OPEN_IN_TEST.set(false);
+            assert_eq!(journal().covers(first, first + 3), open_too, "taken only when asked to");
+            if open_too {
+                assert!(guards().protected.contains(first), "guarded again by the batch");
+                assert!(guards().clean.contains(first + 2), "the others stay clean");
+            }
+            ask_ahead_done();
+            assert!(!journal().covers(first, first + 3));
+        }
+        title_memory_unmapping(view, 3 * BLOCK);
+        // SAFETY: our view.
+        unsafe { UnmapViewOfFile(windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }) };
     }
 
     /// A placeholder of `blocks` blocks, each its own.

@@ -479,9 +479,27 @@ pub fn replay(folder: &Path, options: &Options) -> Result<Vec<(String, Report)>>
         };
         let mut b = player.prepare(options)?;
         let (mut stamps_a, mut stamps_b) = (Vec::new(), Vec::new());
-        for _ in 0..options.loops.max(1) {
-            stamps_a.push(player.once(&plain, &mut a)?);
-            stamps_b.push(player.once(options, &mut b)?);
+        // A warm-up of each, not counted; then the order turns every loop
+        // (A B, B A, ...): the second of a pair ran ~3 ms faster than the
+        // first whatever it was (run 777, A against A, 02/12).
+        let _ = player.once(&plain, &mut a)?;
+        let _ = player.once(options, &mut b)?;
+        a.1.pictures.clear();
+        b.1.pictures.clear();
+        a.1.frame_ms.clear();
+        b.1.frame_ms.clear();
+        a.1.delta_ms.clear();
+        b.1.delta_ms.clear();
+        a.1.busy_ms.clear();
+        b.1.busy_ms.clear();
+        for i in 0..options.loops.max(1) {
+            if i % 2 == 0 {
+                stamps_a.push(player.once(&plain, &mut a)?);
+                stamps_b.push(player.once(options, &mut b)?);
+            } else {
+                stamps_b.push(player.once(options, &mut b)?);
+                stamps_a.push(player.once(&plain, &mut a)?);
+            }
         }
         out.push(("unchanged".into(), player.finish(&plain, a, &stamps_a)?));
         out.push(("with the experiments".into(), player.finish(options, b, &stamps_b)?));
@@ -556,7 +574,9 @@ pub struct Player {
 }
 
 /// What a command of a list is timed as.
-type Stamp = (usize, &'static str, u32);
+/// A timed command: its query, its kind, the pipeline (or copy target) it
+/// ran, and for a buffer copy its source, destination and bytes.
+type Stamp = (usize, &'static str, u32, Option<(u32, u32, u64)>);
 
 /// With a stamp of a copy to a texture: this bit and the texture's number
 /// stand for the pipeline's.
@@ -1976,12 +1996,18 @@ impl Player {
             let buffer = r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0;
             // With all buffers in the card's memory there is no room for
             // their copies as well.
-            let pc = buffer
-                && (buffers == Buffers::Card || room.is_some_and(|room| room < size + (1 << 30)));
+            // The copies are read only between loops, outside what is timed:
+            // in the PC's memory they leave the card's to the frame (with them
+            // on the card the capture of run 777 went 0.9 GB over the budget,
+            // which the title itself is not). `VICTORY_REPLAY_MASTERS_CARD=1`:
+            // on the card where there is room, as before.
+            let card_ok = std::env::var_os("VICTORY_REPLAY_MASTERS_CARD").is_some_and(|v| v == "1");
+            let pc = !card_ok
+                || buffer && (buffers == Buffers::Card || room.is_some_and(|room| room < size + (1 << 30)));
             let props = if pc {
                 D3D12_HEAP_PROPERTIES {
                     Type: D3D12_HEAP_TYPE_CUSTOM,
-                    CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE,
+                    CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
                     MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
                     ..Default::default()
                 }
@@ -2713,7 +2739,12 @@ impl Player {
                     } => COPY_TO | dst,
                     _ => NONE,
                 };
-                stamps.push((**next as usize, category, runs));
+                let copy = match c {
+                    Cmd::CopyBuffer { dst, src, len, .. } => Some((*src, *dst, *len)),
+                    Cmd::CopyResource { dst, src } => Some((*src, *dst, self.size_of(*src))),
+                    _ => None,
+                };
+                stamps.push((**next as usize, category, runs, copy));
                 **next += 1;
             }
         }
@@ -3331,18 +3362,109 @@ impl Player {
 
     /// The time by command: the median of the loops, without the first (which
     /// is slower) where there are others.
+    /// Bytes the card holds for resource `id` (0 when unknown).
+    fn size_of(&self, id: u32) -> u64 {
+        self.objects.get(&id).map_or(0, |o| {
+            // SAFETY: plain queries of a live resource.
+            unsafe {
+                let desc = o.res.GetDesc();
+                self.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes
+            }
+        })
+    }
+
+    /// Where a resource lies: `card`, `pc-wc` (write-combined, the card reads
+    /// it over the bus), `pc-wb` (cached), `upload`, `readback`, `placed:<heap
+    /// kind>`, `backbuffer`.
+    fn pool_of(&self, index: usize) -> String {
+        let r = &self.frame.resources[index];
+        match &r.place {
+            Place::Committed { props, .. } => match gpu::seen(props) {
+                Seen::No => "card".into(),
+                Seen::Combined => "pc-wc".into(),
+                Seen::Cached => "pc-wb".into(),
+                Seen::ReadBack => "readback".into(),
+            },
+            Place::Placed { heap, .. } => {
+                let h = self.frame.heaps.iter().find(|h| h.id == *heap);
+                match h.map(|h| gpu::seen(&h.props)) {
+                    Some(Seen::No) => "placed-card".into(),
+                    Some(Seen::Combined) => "placed-pc-wc".into(),
+                    Some(Seen::Cached) => "placed-pc-wb".into(),
+                    Some(Seen::ReadBack) => "placed-readback".into(),
+                    None => "placed-?".into(),
+                }
+            }
+            Place::BackBuffer {} => "backbuffer".into(),
+        }
+    }
+
+    /// `memory-map.csv` and `copy-map.csv` beside the capture (never
+    /// published: they name the capture's resources): per resource its size,
+    /// kind, pool, whether the frame uses it, and the card time and bytes of
+    /// the copies it is the source or destination of; per pair of resources
+    /// the copies between them. With `--timing detailed`.
+    fn write_maps(&self, copies: &HashMap<(u32, u32), (Vec<f64>, u32, u64)>) {
+        let mut per: HashMap<u32, (f64, u64, f64, u64)> = HashMap::new();
+        let mut rows = String::from("src,dst,src_pool,dst_pool,src_name,dst_name,copies,bytes,ms
+");
+        let mut pairs: Vec<_> = copies.iter().map(|(k, v)| (*k, median(&v.0), v.1, v.2)).collect();
+        pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for ((src, dst), ms, n, bytes) in &pairs {
+            let e = per.entry(*src).or_default();
+            e.0 += ms;
+            e.1 += bytes;
+            let e = per.entry(*dst).or_default();
+            e.2 += ms;
+            e.3 += bytes;
+            let pool = |id: &u32| self.objects.get(id).map_or("?".to_owned(), |o| self.pool_of(o.index));
+            let name = |id: &u32| self.objects.get(id).map_or(String::new(), |o| self.frame.resources[o.index].name.replace(',', ";"));
+            let _ = writeln!(rows, "{src},{dst},{},{},{},{},{n},{bytes},{ms:.4}", pool(src), pool(dst), name(src), name(dst));
+        }
+        let _ = std::fs::write(self.folder.join("copy-map.csv"), rows);
+        let mut map = String::from("id,name,dimension,format,width,height,size,pool,idle,copy_src_ms,copy_src_bytes,copy_dst_ms,copy_dst_bytes
+");
+        for (id, o) in &self.objects {
+            let r = &self.frame.resources[o.index];
+            let p = per.get(id).copied().unwrap_or_default();
+            let _ = writeln!(
+                map,
+                "{id},{},{},{},{},{},{},{},{},{:.4},{},{:.4},{}",
+                r.name.replace(',', ";"),
+                r.desc.dimension,
+                r.desc.format,
+                r.desc.width,
+                r.desc.height,
+                self.size_of(*id),
+                self.pool_of(o.index),
+                r.idle,
+                p.0,
+                p.1,
+                p.2,
+                p.3
+            );
+        }
+        let _ = std::fs::write(self.folder.join("memory-map.csv"), map);
+    }
+
     fn detail(&self, built: &Sends, stamps: &[Vec<u64>], o: &Options, report: &mut Report) {
         let mut kinds: BTreeMap<&str, (Vec<f64>, u32)> = BTreeMap::new();
         let mut shaders: HashMap<u32, (Vec<f64>, u32)> = HashMap::new();
+        let mut copies: HashMap<(u32, u32), (Vec<f64>, u32, u64)> = HashMap::new();
         let loops = if stamps.len() > 2 { &stamps[1..] } else { stamps };
         for stamps in loops {
             let mut of_kind: BTreeMap<&str, (f64, u32)> = BTreeMap::new();
             let mut of_shader: HashMap<u32, (f64, u32)> = HashMap::new();
+            let mut of_copy: HashMap<(u32, u32), (f64, u32, u64)> = HashMap::new();
             for l in built.steps.iter().flat_map(|(_, l)| l) {
                 let mut before = stamps[l.first as usize];
-                for &(at, kind, pso) in &l.stamps {
+                for &(at, kind, pso, copy) in &l.stamps {
                     let ms = stamps[at].saturating_sub(before) as f64 * 1e3 / self.frequency;
                     before = before.max(stamps[at]);
+                    if let Some((src, dst, bytes)) = copy {
+                        let c = of_copy.entry((src, dst)).or_default();
+                        *c = (c.0 + ms, c.1 + 1, c.2 + bytes);
+                    }
                     let k = of_kind.entry(kind).or_default();
                     *k = (k.0 + ms, k.1 + 1);
                     if pso != NONE {
@@ -3361,7 +3483,14 @@ impl Player {
                 all.0.push(ms);
                 all.1 = n;
             }
+            for (k, (ms, n, bytes)) in of_copy {
+                let all = copies.entry(k).or_default();
+                all.0.push(ms);
+                all.1 = n;
+                all.2 = bytes;
+            }
         }
+        self.write_maps(&copies);
         let kinds = kinds.into_iter().map(|(k, (ms, n))| (k, (median(&ms), n)));
         let shaders = shaders.into_iter().map(|(k, (ms, n))| (k, (median(&ms), n)));
         report.categories = kinds

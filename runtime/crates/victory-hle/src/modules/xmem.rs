@@ -337,6 +337,36 @@ fn layout(size: usize, attributes: u64) -> Option<Layout> {
     Layout::from_size_align(size.checked_add(align)?, align).ok()
 }
 
+/// Smallest block of [`XMemAllocDefault`] that `VICTORY_ALLOC_WATCH=1` gives
+/// write-watched memory.
+const WATCHED_ALLOC_MIN: usize = 1 << 20;
+
+/// Blocks [`XMemAllocDefault`] made as write-watched reservations, by
+/// address, for [`XMemFreeDefault`].
+static WATCHED_ALLOCS: Mutex<std::collections::BTreeSet<usize>> = Mutex::new(std::collections::BTreeSet::new());
+
+/// Whether an [`XMemAllocDefault`] block is made as a write-watched
+/// reservation of its own (`VICTORY_ALLOC_WATCH=1`; off unless exactly `1`,
+/// read once).
+///
+/// The host heap's big blocks are plain private memory: the GPU side cannot
+/// ask what the title wrote of them, so a copy of one is made whole at every
+/// refresh (a 21 MB block that shaders write and the card fetches back every
+/// frame: 40 MB a frame, 6 to 9 ms of CPU, and the same sent up). Made as
+/// `XMemVirtualAlloc` makes its reservations (write-watched), the pages the
+/// title wrote are known and only they are copied; landings of fetched data
+/// are told apart by the same machinery as for every other watched copy.
+/// Blocks aligned to more than 64 KiB stay in the host heap; so do those
+/// below [`WATCHED_ALLOC_MIN`].
+///
+/// How a picture could break: as for any write-watched copy; the block lies
+/// in the title's address range (below 2^40) instead of above it, as the
+/// 32-bit-address blocks and every reservation do.
+fn watched_alloc(size: usize, attributes: u64) -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_ALLOC_WATCH").is_some_and(|v| v == "1"));
+    *ON && size >= WATCHED_ALLOC_MIN && attributes >> ALIGNMENT_SHIFT & 0x1f <= 16
+}
+
 type AllocRoutine = extern "system" fn(usize, u64) -> *mut c_void;
 type FreeRoutine = extern "system" fn(*mut c_void, u64);
 
@@ -406,6 +436,14 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
             PAGE_READWRITE,
         );
     }
+    if watched_alloc(size, attributes) {
+        let at = XMemVirtualAlloc(std::ptr::null_mut(), size, MEM_RESERVE | MEM_COMMIT, GRAPHICS, PAGE_READWRITE);
+        if !at.is_null() {
+            WATCHED_ALLOCS.lock().unwrap_or_else(|e| e.into_inner()).insert(at as usize);
+            return at;
+        }
+        // (Out of address space or memory: the host heap may still have it.)
+    }
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
     };
@@ -439,6 +477,10 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
+            VirtualFree(address, 0, MEM_RELEASE);
+            return;
+        }
+        if WATCHED_ALLOCS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(address as usize)) {
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }
@@ -3248,6 +3290,26 @@ mod tests {
         let process = unsafe { GetCurrentProcess() };
         assert_eq!(XMemVirtualQuery(process, address, &mut info), 1);
         info
+    }
+
+    #[test]
+    fn a_watched_alloc_block_is_watched_and_freed_by_its_address() {
+        let p = XMemVirtualAlloc(std::ptr::null_mut(), 2 * MIB, MEM_RESERVE | MEM_COMMIT, GRAPHICS, PAGE_READWRITE);
+        assert!(!p.is_null());
+        WATCHED_ALLOCS.lock().unwrap().insert(p as usize);
+        // SAFETY: committed memory of ours.
+        unsafe { p.cast::<u8>().add(5 * 4096).write(1) };
+        let (mut found, mut count, mut granularity) = ([0usize; 4], 4, 0);
+        // SAFETY: room for `count` addresses.
+        let watched = unsafe {
+            windows_sys::Win32::System::Memory::GetWriteWatch(0, p, 2 * MIB, found.as_mut_ptr().cast(), &mut count, &mut granularity)
+        };
+        assert_eq!((watched, count, found[0]), (0, 1, p as usize + 5 * 4096));
+        XMemFreeDefault(p, 0);
+        assert!(!WATCHED_ALLOCS.lock().unwrap().contains(&(p as usize)));
+        assert_eq!(query(p).flags, 0, "released");
+        // Small blocks and big alignments stay in the host heap.
+        assert!(!watched_alloc(4096, 0));
     }
 
     #[test]

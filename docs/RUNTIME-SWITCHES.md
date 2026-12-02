@@ -709,3 +709,18 @@ Test-only (shader corpus tests in `shader/emit/corpus_tests.rs`, `bitcode/census
 `VICTORY_CORPUS_DUMP`, `VICTORY_CORPUS_FILES`, `VICTORY_CORPUS_LIMIT`, `VICTORY_CORPUS_ONE`, `VICTORY_CORPUS_PAUSE`,
 `VICTORY_CORPUS_TOP`, `VICTORY_CORPUS_WAVE`, `VICTORY_CHAIN_TRACE`, `VICTORY_XLAT_GPU`, and `VICTORY_BANNED_WORDS`
 (`tools/validate` tests: a local file of words the route files must not contain).
+
+## Switches added on 2026-12-02 (evening)
+
+| Name | Default | What it does | Read in |
+|---|---|---|---|
+| `VICTORY_UNWATCHED_DIFF` | off; **on in the defaults profile** | A card copy of title memory nobody tells us about (no write watch, no guards: big host-heap blocks of the title's default allocator) is compared 4 KiB at a time with its CPU side at each refresh, and only differing pages are taken and sent up, instead of all of it. Measured: -4 ms a frame (4 runs), 40 -> 18 MB a frame up the bus, picture unchanged. | `gpu/shadow.rs` `unwatched_diff`, `copy_differing` |
+| `VICTORY_LAND_ECHO_CARD` | off | Pages a landing put into a copy with no CPU side are hashed (128 bits, of the fetched bytes) and not sent up again while unchanged. No measurable effect. | `gpu/shadow.rs` `land_echo_card` |
+| `VICTORY_GUARD_BATCH_OPEN` | off | With `VICTORY_GUARD_BATCH=1`: the batched guard asking also takes view ranges whose first block is open. No measurable effect. | `gpu/watch.rs` `guard_batch_open` |
+| `VICTORY_ASK_MERGE` | 0 | Blocks: kernel write-watch askings of hot runs this close are one call. Not measured. | `gpu/adapt.rs` `merge_gap` |
+| `VICTORY_ALLOC_WATCH` | off | Big blocks of the title's default allocator become write-watched reservations. Measured slower (+30 ms: the CPU then waits for the card on memory both write); keep off. | `hle/modules/xmem.rs` `watched_alloc` |
+| `VICTORY_REPLAY_MASTERS_CARD` | off | Replay only: its restore copies on the card where there is room, as before (they now lie in the PC's memory, which keeps the card's budget to the frame). | `gpu/replay/play.rs` `make_masters` |
+
+`victory replay --compare` now runs a warm-up of each side and turns the order every loop (A B, B A); `--timing
+detailed` also writes `copy-map.csv` and `memory-map.csv` beside the capture (local files: they name the capture's
+resources).

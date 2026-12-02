@@ -11103,6 +11103,13 @@ fn submit_split_line(frames: f64) {
         }
     }
     {
+        // Every build: memory nobody tells us about, compared before it is taken (VICTORY_UNWATCHED_DIFF).
+        let u: [f64; 2] = std::array::from_fn(|i| crate::shadow::UNWATCHED[i].swap(0, Ordering::Relaxed) as f64 / frames / 1e6);
+        if u[0] > 0.0 {
+            tracing::info!("unwatched memory compared before it is taken per frame (VICTORY_UNWATCHED_DIFF=1): {:.1} MB compared, {:.1} MB differed and went up", u[0], u[1]);
+        }
+    }
+    {
         // Every build: the write watch's askings by how they were answered.
         use crate::watch::{ASK_BY, ASK_MORE};
         let by: [[f64; 3]; 6] = std::array::from_fn(|k| std::array::from_fn(|i| ASK_BY[k][i].swap(0, Ordering::Relaxed) as f64 / frames));

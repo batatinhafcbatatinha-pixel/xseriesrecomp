@@ -422,3 +422,15 @@ fn locks_count_waits_and_hold_time_with_the_clocks_on() {
     }
     panic!("no wait was counted in 20 tries");
 }
+
+#[test]
+fn runs_apart_by_a_few_blocks_are_one_call_with_the_merge_gap() {
+    let runs = [(0, 4), (6, 8), (20, 22), (23, 30)];
+    // No gap: each run its own call.
+    assert_eq!(merge_runs(&runs, 0), runs.to_vec());
+    // Two blocks: the first two join, the third and fourth do (one apart).
+    assert_eq!(merge_runs(&runs, 2), vec![(0, 8), (20, 30)]);
+    // Large: one call over everything, never past the ends.
+    assert_eq!(merge_runs(&runs, 100), vec![(0, 30)]);
+    assert!(merge_runs(&[], 5).is_empty());
+}

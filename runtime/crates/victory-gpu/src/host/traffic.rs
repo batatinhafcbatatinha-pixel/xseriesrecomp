@@ -52,6 +52,11 @@ pub(super) fn line(frames: f64) {
         mb(crate::shadow::ECHO[1].swap(0, std::sync::atomic::Ordering::Relaxed)),
     );
     tracing::info!(
+        "landings in copies with no CPU side per frame (VICTORY_LAND_ECHO_CARD=1): {:.1} MB left on the card, {:.1} MB hashed and sent up",
+        mb(crate::shadow::ECHO_CARD[0].swap(0, std::sync::atomic::Ordering::Relaxed)),
+        mb(crate::shadow::ECHO_CARD[1].swap(0, std::sync::atomic::Ordering::Relaxed)),
+    );
+    tracing::info!(
         "bytes of host copies over the bus per frame: {:.1} MB up ({:.1} of copies nothing was fetched from), {:.1} MB fetched \
          ({:.1} of copies nothing was sent up to), {} copies; the most:",
         mb(sum(UP)),

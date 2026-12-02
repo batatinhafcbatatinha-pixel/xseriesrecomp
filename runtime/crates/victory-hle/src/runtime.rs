@@ -127,7 +127,7 @@ impl Title {
 
 /// The trimmed text of one element: comments inside it are skipped, not
 /// treated as the end of its value. A manifest generator can write
-/// `<TitleId><!-- generated -->639AA8DD</TitleId>`, which must still give
+/// `<TitleId><!-- generated -->12345678</TitleId>`, which must still give
 /// the title's id rather than an empty field.
 fn field_text(rest: &str) -> String {
     let mut out = String::new();
@@ -296,22 +296,22 @@ mod tests {
     #[test]
     fn a_quoted_angle_bracket_does_not_end_its_tag() {
         let text = "<Game><ShellVisuals DefaultDisplayName=\"A > B\" Description='x>y'/>\
-                    <TitleId>639AA8DD</TitleId>\
+                    <TitleId>12345678</TitleId>\
                     <PersistentLocalStorage><SizeMB>64</SizeMB></PersistentLocalStorage></Game>";
         let t = Title::from_manifest(text);
-        assert_eq!((t.id, t.storage_bytes), (0x639A_A8DD, 64 << 20));
+        assert_eq!((t.id, t.storage_bytes), (0x1234_5678, 64 << 20));
     }
 
     #[test]
     fn reads_title_id_store_id_and_storage_quota() {
         let text = "\u{feff}<?xml version=\"1.0\"?>\n<Game configVersion=\"1\">\
                     <!-- <TitleId>00000000</TitleId> -->\
-                    <Identity Name=\"x\"/>\n  <TitleId>639AA8DD</TitleId>\n\
+                    <Identity Name=\"x\"/>\n  <TitleId>12345678</TitleId>\n\
                     <![CDATA[ <TitleId>1</TitleId> ]]>                    <StoreId>9&amp;C</StoreId><Other><SizeMB>7</SizeMB></Other>\
                     <PersistentLocalStorage>\n  <SizeMB>1024</SizeMB> <!-- c -->\n\
                     </PersistentLocalStorage></Game>";
         let t = Title::from_manifest(text);
-        assert_eq!((t.id, t.storage_bytes), (0x639A_A8DD, 1024 << 20));
+        assert_eq!((t.id, t.storage_bytes), (0x1234_5678, 1024 << 20));
         assert_eq!(t.store_id, "9&C");
         assert_eq!(Title::from_manifest("").storage_bytes, 0);
     }
@@ -319,12 +319,12 @@ mod tests {
     #[test]
     fn inline_comments_do_not_truncate_a_field() {
         let text = "<Game>\
-            <TitleId><!-- generated -->639AA8DD</TitleId>\
+            <TitleId><!-- generated -->12345678</TitleId>\
             <StoreId>9&amp;<!-- keep -->C</StoreId>\
             <PersistentLocalStorage><SizeMB><!-- n -->1024</SizeMB></PersistentLocalStorage>\
             </Game>";
         let t = Title::from_manifest(text);
-        assert_eq!(t.id, 0x639A_A8DD);
+        assert_eq!(t.id, 0x1234_5678);
         assert_eq!(t.store_id, "9&C");
         assert_eq!(t.storage_bytes, 1024 << 20);
     }
