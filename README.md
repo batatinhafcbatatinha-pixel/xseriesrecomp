@@ -43,22 +43,25 @@ More detail: [docs/STRUCTURE.md](docs/STRUCTURE.md) (the tree), [docs/ARCHITECTU
 
 ## Measurements
 
-Branch `development` as it is here (its defaults on: adaptive memory, commit on first touch with committed chunks
-remembered, compare of unwatched memory, shared texture views), measured on 2026-12-03: four runs of one test scene,
-no frame generation, one PC (Ryzen 5 3600, 16 GB, RTX 3050 Laptop 8 GB). `main` has its own table.
+Branch `development` as it is here (its defaults profile on, `apps/victory/src/profile.rs`), measured on
+2026-12-03: three runs of one test scene, native 720p render, no frame generation, one PC (Ryzen 5 3600, 16 GB,
+RTX 3050 Laptop 8 GB, the card locked at 1900 MHz core and 5501 MHz memory, see
+[docs/MEASURING.md](docs/MEASURING.md)). `main` has its own table.
 
 | Measure | Value |
 |---|---|
-| Frame time | 110 ms (runs: 109.4, 111.7, 108.9, 110.1; mean of the last 120 s) |
-| FPS (no frame generation) | 9.1 |
-| CPU use | 73% |
-| GPU use | 94% |
-| RAM (process) | 14.1 GB (runs: 14.2, 14.2, 14.1, 14.0) |
-| VRAM | 6.8 GB (runs: 6.9, 6.8, 6.9, 6.7) |
+| Frame time | 88.9 ms (runs: 88.8, 88.6, 89.4; mean of the last 120 s) |
+| FPS (no frame generation) | 11.2 |
+| CPU use | 81% |
+| GPU use | 93% |
+| RAM (process) | 14.9 GB (runs: 14.7, 14.9, 15.2) |
+| VRAM | 7.6 GB (runs: 7.0, 7.8, 7.9) |
 
-Frame time varies about 4 ms from run to run. The card is now the limit (busy ~100 ms a frame; the submitting
-thread ~70-85 ms). With `VICTORY_FILE_BUFFERED=1` (off by default) the
-first scene comes about 120 s sooner; the frame time in it is the same (runs: 119.0, 118.5).
+Frame time varies about 3 ms from run to run. Against the previous table (110 ms, card at 1350 MHz): the clocks
+give about 11 ms of it (the card was busy ~100 ms a frame, now ~84), the defaults the rest. RAM and VRAM are higher
+than before (windows of title memory kept on the card, the set of switches only this branch has); both are to come
+down again. The card is the limit again (busy ~84 ms a frame, mostly the title's own shaders, latency-bound). With `VICTORY_FILE_BUFFERED=1` (off by default) the
+first scene comes about 120 s sooner; the frame time in it is the same.
 
 ## Legal
 

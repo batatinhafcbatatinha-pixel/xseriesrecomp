@@ -755,6 +755,13 @@ Replay: `--dedup-state` drops root arguments and buffers set again unchanged (a 
 processor's share; ~0 in the test capture). Fix: `adapt` no longer asks `VirtualQuery` again every asking about
 blocks it found unfit to be made read-only (`UNFIT_FRAMES`, 64 frames).
 
+Defaults profile of `development` only (2026-12-03): `VICTORY_TEXTURE_USE=2`, `VICTORY_BARRIERS=native`,
+`VICTORY_WINDOW_UNIFY=2`, `VICTORY_WINDOW_HEAT=1`, `VICTORY_WATCH_SHARDS=64`, `VICTORY_PORT_DESCRIPTORS=1`,
+`VICTORY_DRAW_LEAN=1`, `VICTORY_CARD_LIFE=1` (all existing switches, measured as one set). The submitting thread's
+preparation 61-67 -> 53-54 ms a frame and the frame 91 -> 88.9 ms (three runs), picture unchanged; RAM ~+0.2 GB,
+VRAM up to 7.9 GB, which is why `main` does not have them yet. Not with them: `VICTORY_TEXTURES=2`, whose single
+budget turns windows away from the card (+1 GB of the PC's memory read by the card).
+
 Fix (always on): `adapt::ask_timed` split one asking into several kernel calls; when a later call failed (a range
 across two reservations), the pages the earlier calls had found, which the kernel had already reset, were dropped
 and never named again. They are now noted written (`watch::orphans_noted`). Test
