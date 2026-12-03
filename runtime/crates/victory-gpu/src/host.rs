@@ -11103,6 +11103,17 @@ fn submit_split_line(frames: f64) {
         }
     }
     {
+        // Every build: the kernel's write-watch askings by size.
+        let k: [[f64; 4]; 4] = std::array::from_fn(|b| std::array::from_fn(|i| crate::watch::KERNEL_ASKS[b][i].swap(0, Ordering::Relaxed) as f64 / frames));
+        if k.iter().map(|b| b[0]).sum::<f64>() > 0.0 {
+            let part = |b: usize| format!("{:.0} calls {:.1} ms {:.0} MiB {:.0} pages", k[b][0], k[b][1] / 1e6, k[b][2], k[b][3]);
+            tracing::info!(
+                "kernel write-watch askings per frame by size: up to 1 MiB {}; up to 16 MiB {}; up to 256 MiB {}; more {}",
+                part(0), part(1), part(2), part(3)
+            );
+        }
+    }
+    {
         // Every build: memory nobody tells us about, compared before it is taken (VICTORY_UNWATCHED_DIFF).
         let u: [f64; 2] = std::array::from_fn(|i| crate::shadow::UNWATCHED[i].swap(0, Ordering::Relaxed) as f64 / frames / 1e6);
         if u[0] > 0.0 {

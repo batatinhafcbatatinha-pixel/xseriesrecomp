@@ -5429,8 +5429,58 @@ fn census_checked(from: usize, to: usize) {
     crate::adapt::checked(to - from);
 }
 
+/// Blocks of quiet memory between two stale runs of one refresh that are
+/// walked with them, so that the runs are one asking and one walk
+/// (`VICTORY_STALE_GAP=<blocks>`; 0, each run its own, unless set; read once).
+///
+/// The title's big heap is refreshed whole some ten times a frame and, of
+/// its 2,800 blocks, a few moved each time: 95 walks a frame (6.6 ms, 70
+/// microseconds each, 347 MB walked, of which the asking of the write
+/// watch or the guards is most) where the stale runs lie some blocks
+/// apart. A walk of a run is an asking and a pass over its pages; the
+/// blocks in a gap are proved current, so a walk over them finds nothing
+/// newer than the copy holds and copies nothing: the walk of the whole
+/// range, which is what a refresh did before the blocks' counters, is the
+/// limit. What changes: fewer askings, each over a longer range (some
+/// 50 nanoseconds a block more). With 32 blocks, if a refresh's runs fall
+/// from about 9 to 3, 2 to 4 ms a frame of the threads' time.
+fn stale_gap() -> usize {
+    static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| std::env::var("VICTORY_STALE_GAP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+/// `runs` (byte ranges, in order, apart) with those at most `gap` blocks
+/// apart joined.
+fn merge_stale_runs(runs: Vec<(usize, usize)>, gap: usize) -> Vec<(usize, usize)> {
+    if gap == 0 || runs.len() < 2 {
+        return runs;
+    }
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(runs.len());
+    for (a, b) in runs {
+        match out.last_mut() {
+            Some(last) if a - last.1 <= gap * PAGE => last.1 = b,
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod stale_gap_tests {
+    use super::{PAGE, merge_stale_runs};
+
+    #[test]
+    fn stale_runs_a_few_blocks_apart_are_one_walk() {
+        let runs = vec![(0, PAGE), (3 * PAGE, 4 * PAGE), (40 * PAGE, 41 * PAGE)];
+        assert_eq!(merge_stale_runs(runs.clone(), 0), runs);
+        assert_eq!(merge_stale_runs(runs.clone(), 2), vec![(0, 4 * PAGE), (40 * PAGE, 41 * PAGE)]);
+        assert_eq!(merge_stale_runs(runs, 100), vec![(0, 41 * PAGE)]);
+        assert!(merge_stale_runs(Vec::new(), 4).is_empty());
+    }
+}
+
 impl Shadow {
-    /// The host GPU address of a title address inside the buffer.
+    /// The host GPU address of a title address inside the buffer."""
     pub(crate) fn gpu(&self, address: u64) -> u64 {
         self.gpu + (address - self.start)
     }
@@ -6987,7 +7037,7 @@ impl Shadow {
             if self.quiet_current(from, to) {
                 return 0;
             }
-            let runs = self.quiet_stale_runs(from, to);
+            let runs = merge_stale_runs(self.quiet_stale_runs(from, to), stale_gap());
             if !runs.is_empty() && runs != [(from, to)] {
                 let miss = QUIET_MISS.with(|m| m.get());
                 let mut bytes = 0;

@@ -434,3 +434,20 @@ fn runs_apart_by_a_few_blocks_are_one_call_with_the_merge_gap() {
     assert_eq!(merge_runs(&runs, 100), vec![(0, 30)]);
     assert!(merge_runs(&[], 5).is_empty());
 }
+
+#[test]
+fn calls_made_together_answer_in_the_order_of_the_calls() {
+    let _watch = crate::test_serial::watch();
+    setup();
+    let w = Watched::new(8);
+    w.write(1, 0);
+    w.write(5, 8);
+    w.write(7, 16);
+    let f = w.first();
+    let calls = vec![(f, f + 2), (f + 2, f + 4), (f + 4, f + 6), (f + 6, f + 8)];
+    let answer = asked_together(calls, crate::watch::kernel_written_raw).expect("write-watched");
+    let pages: Vec<usize> = answer.iter().map(|p| p.0).collect();
+    assert_eq!(pages, vec![f + 1, f + 5, f + 7]);
+    // Reset by the asking: nothing is found again.
+    assert!(asked_together(vec![(f, f + 4), (f + 4, f + 8)], crate::watch::kernel_written_raw).expect("watched").is_empty());
+}

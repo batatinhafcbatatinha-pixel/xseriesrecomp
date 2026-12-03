@@ -844,8 +844,13 @@ fn ask_timed(first: usize, last: usize, raw: Raw) -> Option<Vec<(usize, u16)>> {
     let asked: usize = runs.iter().map(|&(a, b)| b - a).sum();
     // The calls: the hot runs, or with `VICTORY_ASK_MERGE` those apart by a
     // few read-only blocks together.
-    for (a, b) in merge_runs(&runs, merge_gap()) {
-        pages.extend(raw(a, b)?);
+    let calls = merge_runs(&runs, merge_gap());
+    if calls.len() >= PARALLEL_MIN && parallel() && PARALLEL_OK.get() {
+        pages = asked_together(calls, raw)?;
+    } else {
+        for (a, b) in calls {
+            pages.extend(raw(a, b)?);
+        }
     }
     add(C::Asked, (asked * BLOCK) as u64);
     let skipped = last - first - asked;
@@ -916,6 +921,59 @@ fn merge_runs(runs: &[(usize, usize)], gap: usize) -> Vec<(usize, usize)> {
         }
     }
     out
+}
+
+/// Calls of one asking at which they are spread over the kept threads.
+const PARALLEL_MIN: usize = 4;
+
+thread_local! {
+    /// Set by a flush's asking ahead on the submitting thread
+    /// ([`parallel_scope`]): the only place the calls of an asking are
+    /// spread (a helper thread asking for an update must not wait for helpers).
+    static PARALLEL_OK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the calls of a flush's asking go to the kept threads
+/// (`VICTORY_ASK_PARALLEL=1`; off unless exactly `1`, read once).
+///
+/// Some 516 calls a frame that reset written pages on ranges of a MiB or
+/// less took 8 to 15 ms of the submitting thread (15-28 microseconds each,
+/// run 799): a clean range costs 6.6 ns a page, so the price is the call
+/// (page-table and TLB work), not the size. With the switch the calls of one
+/// asking over a range, which are apart and ask about blocks of their own,
+/// are made by the kept threads and the submitting one together, and the
+/// answers joined in order, before anything is noted: what is noted, in what
+/// order, and what is asked are what they were. Whether the kernel lets
+/// calls reset in parallel faster than one after another is not known;
+/// it is the measurement to make.
+fn parallel() -> bool {
+    crate::asked_for!("VICTORY_ASK_PARALLEL")
+}
+
+/// Runs `f` with [`parallel`] askings allowed on this thread.
+pub(crate) fn parallel_scope<T>(f: impl FnOnce() -> T) -> T {
+    let before = PARALLEL_OK.replace(parallel());
+    let out = f();
+    PARALLEL_OK.set(before);
+    out
+}
+
+/// `raw` of each of `calls`, on the kept threads and this one; the answers
+/// in the order of the calls. `None` if one is.
+fn asked_together(calls: Vec<(usize, usize)>, raw: Raw) -> Option<Vec<(usize, u16)>> {
+    let answers: std::sync::Arc<Vec<Mutex<Option<Option<Vec<(usize, u16)>>>>>> =
+        std::sync::Arc::new((0..calls.len()).map(|_| Mutex::new(None)).collect());
+    let told = answers.clone();
+    let n = calls.len();
+    crate::shadow::wide_each(n, move |i| {
+        let (a, b) = calls[i];
+        *told[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(raw(a, b));
+    });
+    let mut pages = Vec::new();
+    for answer in answers.iter() {
+        pages.extend(answer.lock().unwrap_or_else(|e| e.into_inner()).take().flatten()?);
+    }
+    Some(pages)
 }
 
 /// The runs of `[first, last)` between `hot` runs.

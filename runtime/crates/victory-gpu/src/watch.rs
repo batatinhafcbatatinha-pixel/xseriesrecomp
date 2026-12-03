@@ -843,6 +843,12 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
 }
 
 /// [`kernel_written`], every block asked.
+/// The kernel's write-watch askings since the last frame-rate line, by the
+/// size they cover (up to 1 MiB, 16 MiB, 256 MiB, more): calls, nanoseconds,
+/// MiB covered, pages found written.
+pub(crate) static KERNEL_ASKS: [[std::sync::atomic::AtomicU64; 4]; 4] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 4] }; 4];
+
 pub(crate) fn kernel_written_raw(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
@@ -856,6 +862,7 @@ pub(crate) fn kernel_written_raw(first: usize, last: usize) -> Option<Vec<(usize
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let census = crate::access::on().then(std::time::Instant::now);
+        let timed = std::time::Instant::now();
         // SAFETY: the answer buffer holds `count` entries.
         let failed = unsafe {
             GetWriteWatch(
@@ -871,6 +878,20 @@ pub(crate) fn kernel_written_raw(first: usize, last: usize) -> Option<Vec<(usize
         {
             tally(10, u64::from(failed));
             tally(11, started.elapsed().as_nanos() as u64);
+        }
+        {
+            // Every build: the kernel's askings by the size they cover.
+            let bytes = (last - first) * PAGE;
+            let bucket = match bytes {
+                b if b <= 1 << 20 => 0,
+                b if b <= 16 << 20 => 1,
+                b if b <= 256 << 20 => 2,
+                _ => 3,
+            };
+            KERNEL_ASKS[bucket][0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            KERNEL_ASKS[bucket][1].fetch_add(timed.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            KERNEL_ASKS[bucket][2].fetch_add((bytes >> 20) as u64, std::sync::atomic::Ordering::Relaxed);
+            KERNEL_ASKS[bucket][3].fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed);
         }
         if failed {
             return None;
@@ -906,6 +927,22 @@ pub(crate) fn kernel_written_raw(first: usize, last: usize) -> Option<Vec<(usize
 /// call that resets written pages costs 30-70 microseconds whatever the
 /// range).
 const AHEAD_GAP: usize = (8 << 20) / PAGE;
+
+/// [`AHEAD_GAP`], or `VICTORY_AHEAD_GAP_KB` (KiB, at least one 64 KiB page;
+/// read once). A kernel asking costs about 6.6 ns per 4 KiB page of the range
+/// it covers, clean or written, with or without the reset (measured on the
+/// test PC, 02/12), and about 3 us a call: the gaps an 8 MiB join walks cost
+/// more than the calls it saves (run 796: ~20% of the submitting thread in the
+/// kernel's askings).
+fn ahead_gap() -> usize {
+    static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| {
+        std::env::var("VICTORY_AHEAD_GAP_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(AHEAD_GAP, |kb| (kb << 10).div_ceil(PAGE).max(1))
+    })
+}
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
 
@@ -940,7 +977,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         let mut last = pieces[i].1;
         let mut k = i + 1;
         while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
+            && pieces[k].0 <= last + ahead_gap()
             && last.max(pieces[k].1) - first <= AHEAD_MAX
         {
             last = last.max(pieces[k].1);
@@ -1014,11 +1051,11 @@ pub(crate) fn ask_flush(ranges: &[(usize, usize)]) {
         let first = pieces[i].0;
         let mut last = pieces[i].1;
         let mut k = i + 1;
-        while k < pieces.len() && pieces[k].0 <= last + AHEAD_GAP && last.max(pieces[k].1) - first <= AHEAD_MAX {
+        while k < pieces.len() && pieces[k].0 <= last + ahead_gap() && last.max(pieces[k].1) - first <= AHEAD_MAX {
             last = last.max(pieces[k].1);
             k += 1;
         }
-        ask_pieces(&pieces[i..k], &mut asked, &mut written);
+        crate::adapt::parallel_scope(|| ask_pieces(&pieces[i..k], &mut asked, &mut written));
         i = k;
     }
     if asked.is_empty() {

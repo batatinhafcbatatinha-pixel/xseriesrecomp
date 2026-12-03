@@ -717,7 +717,13 @@ Test-only (shader corpus tests in `shader/emit/corpus_tests.rs`, `bitcode/census
 | `VICTORY_UNWATCHED_DIFF` | off; **on in the defaults profile** | A card copy of title memory nobody tells us about (no write watch, no guards: big host-heap blocks of the title's default allocator) is compared 4 KiB at a time with its CPU side at each refresh, and only differing pages are taken and sent up, instead of all of it. Measured: -4 ms a frame (4 runs), 40 -> 18 MB a frame up the bus, picture unchanged. | `gpu/shadow.rs` `unwatched_diff`, `copy_differing` |
 | `VICTORY_LAND_ECHO_CARD` | off | Pages a landing put into a copy with no CPU side are hashed (128 bits, of the fetched bytes) and not sent up again while unchanged. No measurable effect. | `gpu/shadow.rs` `land_echo_card` |
 | `VICTORY_GUARD_BATCH_OPEN` | off | With `VICTORY_GUARD_BATCH=1`: the batched guard asking also takes view ranges whose first block is open. No measurable effect. | `gpu/watch.rs` `guard_batch_open` |
-| `VICTORY_ASK_MERGE` | 0 | Blocks: kernel write-watch askings of hot runs this close are one call. Not measured. | `gpu/adapt.rs` `merge_gap` |
+| `VICTORY_ASK_MERGE` | 0 | Blocks: kernel write-watch askings of hot runs this close are one call. Measured at 800 and 64: fewer calls, same time (the kernel's cost follows the written pages it resets, not the calls). | `gpu/adapt.rs` `merge_gap` |
+| `VICTORY_ASK_PARALLEL` | off | A flush's kernel askings run on the kept helper threads, answers joined in order. No measurable effect. | `gpu/adapt.rs` `parallel` |
+| `VICTORY_AHEAD_GAP_KB` | 8192 | KiB: the gap the submission's and the flush's kernel askings join across. Smaller values measured the same. | `gpu/watch.rs` `ahead_gap` |
+| `VICTORY_STALE_GAP` | 0 | Blocks: stale runs of one refresh this close are one walk. No measurable effect. | `gpu/shadow.rs` `stale_gap` |
+
+Every build now logs "kernel write-watch askings per frame by size" (calls, time, MiB and pages, by the size each
+call covers: `gpu/watch.rs` `KERNEL_ASKS`, written in `gpu/host.rs`).
 | `VICTORY_ALLOC_WATCH` | off | Big blocks of the title's default allocator become write-watched reservations. Measured slower (+30 ms: the CPU then waits for the card on memory both write); keep off. | `hle/modules/xmem.rs` `watched_alloc` |
 | `VICTORY_REPLAY_MASTERS_CARD` | off | Replay only: its restore copies on the card where there is room, as before (they now lie in the PC's memory, which keeps the card's budget to the frame). | `gpu/replay/play.rs` `make_masters` |
 
