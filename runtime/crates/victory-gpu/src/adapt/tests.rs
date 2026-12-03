@@ -451,3 +451,42 @@ fn calls_made_together_answer_in_the_order_of_the_calls() {
     // Reset by the asking: nothing is found again.
     assert!(asked_together(vec![(f, f + 4), (f + 4, f + 8)], crate::watch::kernel_written_raw).expect("watched").is_empty());
 }
+
+static FAIL_SECOND_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The kernel's answer, but the second call of each asking fails (a hot run
+/// across two reservations).
+fn fail_second(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
+    if FAIL_SECOND_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 1 {
+        return None;
+    }
+    crate::watch::kernel_written_raw(first, last)
+}
+
+#[test]
+fn a_failed_call_keeps_what_the_calls_before_it_reset() {
+    let _watch = crate::test_serial::watch();
+    setup();
+    let w = Watched::new(3);
+    let base = 60_000;
+    // Blocks 0 and 2 written every frame, 1 quiet until it is made read-only:
+    // the asking is two calls, one per hot run.
+    let mut frame = base;
+    while !armed(w.first() + 1) {
+        w.write(0, 0);
+        w.write(2, 0);
+        w.ask(frame);
+        frame += 1;
+        assert!(frame < base + 2000, "block 1 never made read-only");
+    }
+    assert_eq!(hot_runs(w.first(), w.last()), vec![(w.first(), w.first() + 1), (w.first() + 2, w.first() + 3)]);
+    let _ = take_orphans();
+    w.write(0, 4 * KERNEL_PAGE);
+    w.write(2, 0);
+    FAIL_SECOND_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
+    FRAME_IN_TEST.set(Some(frame));
+    assert!(ask(w.first(), w.last(), fail_second).is_none());
+    // The first call reset block 0's page: it is handed over, not lost.
+    assert_eq!(take_orphans(), vec![(w.first(), 1 << 4)]);
+    assert!(crate::watch::kernel_written_raw(w.first(), w.first() + 1).expect("write-watched").is_empty());
+}

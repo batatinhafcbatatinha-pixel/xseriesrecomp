@@ -717,7 +717,7 @@ Test-only (shader corpus tests in `shader/emit/corpus_tests.rs`, `bitcode/census
 | `VICTORY_UNWATCHED_DIFF` | off; **on in the defaults profile** | A card copy of title memory nobody tells us about (no write watch, no guards: big host-heap blocks of the title's default allocator) is compared 4 KiB at a time with its CPU side at each refresh, and only differing pages are taken and sent up, instead of all of it. Measured: -4 ms a frame (4 runs), 40 -> 18 MB a frame up the bus, picture unchanged. | `gpu/shadow.rs` `unwatched_diff`, `copy_differing` |
 | `VICTORY_LAND_ECHO_CARD` | off | Pages a landing put into a copy with no CPU side are hashed (128 bits, of the fetched bytes) and not sent up again while unchanged. No measurable effect. | `gpu/shadow.rs` `land_echo_card` |
 | `VICTORY_GUARD_BATCH_OPEN` | off | With `VICTORY_GUARD_BATCH=1`: the batched guard asking also takes view ranges whose first block is open. No measurable effect. | `gpu/watch.rs` `guard_batch_open` |
-| `VICTORY_ASK_MERGE` | 0 | Blocks: kernel write-watch askings of hot runs this close are one call. Measured at 800 and 64: fewer calls, same time (the kernel's cost follows the written pages it resets, not the calls). | `gpu/adapt.rs` `merge_gap` |
+| `VICTORY_ASK_MERGE` | 0 | Blocks: kernel write-watch askings of hot runs this close are one call. Measured at 800 and 64: fewer calls, same time (the time was a few askings waiting on the address-space lock, not the calls or the pages; see below). | `gpu/adapt.rs` `merge_gap` |
 | `VICTORY_ASK_PARALLEL` | off | A flush's kernel askings run on the kept helper threads, answers joined in order. No measurable effect. | `gpu/adapt.rs` `parallel` |
 | `VICTORY_AHEAD_GAP_KB` | 8192 | KiB: the gap the submission's and the flush's kernel askings join across. Smaller values measured the same. | `gpu/watch.rs` `ahead_gap` |
 | `VICTORY_STALE_GAP` | 0 | Blocks: stale runs of one refresh this close are one walk. No measurable effect. | `gpu/shadow.rs` `stale_gap` |
@@ -730,3 +730,25 @@ call covers: `gpu/watch.rs` `KERNEL_ASKS`, written in `gpu/host.rs`).
 `victory replay --compare` now runs a warm-up of each side and turns the order every loop (A B, B A); `--timing
 detailed` also writes `copy-map.csv` and `memory-map.csv` beside the capture (local files: they name the capture's
 resources).
+
+## Switches added on 2026-12-03
+
+| Name | Default | What it does | Read in |
+|---|---|---|---|
+| `VICTORY_LAZY_KNOWN` | **on** (`0` turns it off) | With `VICTORY_RAM_LAZY` (part of `VICTORY_RAM=1`): 64 KiB chunks of lazily committed title memory whose part in a lazy range is committed are remembered in a bitmap, so the commit and the check before every announced write (`watch::writing`, `landing`, `kernel_writing`) stop asking `VirtualQuery` region by region. A chunk is known only when it lies wholly in one lazy range, and only if no range was added or cut since the ranges were read (`GEN`); `reserved` and `cut` clear the bits. Measured: those queries were 27 ms a frame of threads' time and crowded the address-space lock that write-watch askings wait behind; askings over 1 ms went from 5-8 a frame to 0.1, frame 116-119 -> 109-112 ms (two runs). | `gpu/ram/lazy.rs` `known_on`, `Done`, `commit_known` |
+| `VICTORY_UNWATCHED_ONEPASS` | **on** (`0` turns it off) | `Shadow::copy_differing` (`VICTORY_UNWATCHED_DIFF`) compares title memory with the CPU side in place, 32 bytes at a time (`safecopy::changed_wide`), instead of reading it into a buffer first. Not while held pieces are guarded. Measured: the compare of ~40 MB a frame 8.5 -> 5.7-6.6 ms. | `gpu/shadow.rs` `unwatched_one_pass` |
+| `VICTORY_FAULT_WAIT_SPACED` | **on** (`0` turns it off) | A write fault waiting for another thread's opening of its block asks `VirtualQuery` at a few spaced moments instead of every 64 spins. No measurable effect on the frame. | `gpu/watch.rs` `fault_wait_spaced` |
+| `VICTORY_DIRTY_CENSUS` | off | Measurement: the 4 KiB pages the kernel's write watch names written, sorted by what else is known of them (landed by us this frame or the last, named again this frame, named last frame, older) and by MiB of address; one log line a frame-rate line. | `gpu/watch.rs` `dirty_census` |
+
+Fix (always on): `adapt::ask_timed` split one asking into several kernel calls; when a later call failed (a range
+across two reservations), the pages the earlier calls had found, which the kernel had already reset, were dropped
+and never named again. They are now noted written (`watch::orphans_noted`). Test
+`adapt::tests::a_failed_call_keeps_what_the_calls_before_it_reset`.
+
+`XMemFreeDefault` of a 32-bit block (made by `XMemVirtualAlloc`, lazily when big) now forgets its lazy range.
+
+New log lines (every build): "kernel write-watch askings per frame by outcome" (failed / nothing written / written),
+"... by caller" (ahead, flush, rest, writes), "... by duration" (<5, <20, <100 µs, <1 ms, longer), "lazy chunks
+before announced writes per frame", "pages found written by askings that then failed"; the unwatched line now
+gives the compare's time. A diagnostics profile (`VICTORY_PROFILE`) marks rounds in which a write-watch asking has
+waited 0.5 ms or more with phase bit 0x100.

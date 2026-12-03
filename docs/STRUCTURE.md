@@ -85,7 +85,7 @@ State after the sync of 2026-12-02: new modules, each behind its own switch unle
 `title_clock.rs` (the title's `QueryPerformanceCounter`, slowed while the frame recorder holds the title; always
 on, served by `victory-hle` `modules/clock.rs`), `coherence.rs` (`VICTORY_COHERENCE_CHECK`), `frametimes.rs`
 (`VICTORY_FRAME_TIMES`), `work.rs` (`VICTORY_GPU_WORK`), `ram/give.rs`, `ram/owners.rs`, `ram/parked.rs`,
-`ram/sys.rs` (the memory census by owner and the `VICTORY_RAM=2` / `VICTORY_RAM_GIVE` cuts), `test_serial.rs`
+`ram/lazy.rs` (`VICTORY_RAM_LAZY` commit on first touch; `Done` remembers chunks committed, `VICTORY_LAZY_KNOWN`), `ram/sys.rs` (the memory census by owner and the `VICTORY_RAM=2` / `VICTORY_RAM_GIVE` cuts), `test_serial.rs`
 (tests that need the process alone). `replay/play.rs` makes the runtime's castable textures castable again
 (`castable`) and checks the card after each setup step. In `victory-hle`: `kernel_writers.rs`, `modules/clock.rs`,
 and in `modules/files.rs` the read statistics and buffered reads (`VICTORY_READ_STATS`, `VICTORY_FILE_BUFFERED`,

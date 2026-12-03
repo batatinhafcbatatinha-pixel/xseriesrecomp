@@ -250,6 +250,14 @@ The lines below come from the changes documented in `STRUCTURE.md` and the switc
 - **`title pipelines known from earlier runs`** and **`title pipelines written down`** (with `VICTORY_PIPELINE_BOOK=1`) give the pipeline and shader counts found in the book at start and the pipelines appended by its next flush. **`early pipelines made before the title asked`** (with `VICTORY_SHADER_LEAN` 4 or more) gives the early list's size, how many host pipelines were made, the worker count and elapsed seconds; it is a background prewarm, not a first-run cache measurement.
 - The existing **`pages noted written whole per frame:`** line now splits whole-page notes by a flush's guard batch, a written hook, notes shown elsewhere by the hook, a guard asking, and notes shown elsewhere beside the guard. Many "by a guard asking" notes still point to view blocks left open (`VICTORY_GUARD_*`); the other fields say which of our own write paths noted them.
 
+### Write-watch lines
+
+"kernel write-watch askings per frame" comes by size, by outcome, by caller and by duration. The total time of
+the askings is usually a few askings that wait for the process's address-space lock (more than 1 ms each, little
+CPU), not the number of calls or of pages: read the duration line first. Many `VirtualQuery` or
+`VirtualProtect` calls on other threads at the same time make those waits (see `VICTORY_LAZY_KNOWN`). With
+`VICTORY_DIRTY_CENSUS=1` a line sorts the pages found written by where they came from.
+
 ## Comparing two logs: `tools/perf/framestats.py`
 
 ```

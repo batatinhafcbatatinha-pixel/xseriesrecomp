@@ -11111,13 +11111,69 @@ fn submit_split_line(frames: f64) {
                 "kernel write-watch askings per frame by size: up to 1 MiB {}; up to 16 MiB {}; up to 256 MiB {}; more {}",
                 part(0), part(1), part(2), part(3)
             );
+            let o: [[f64; 3]; 3] = std::array::from_fn(|b| std::array::from_fn(|i| crate::watch::KERNEL_ASK_KIND[b][i].swap(0, Ordering::Relaxed) as f64 / frames));
+            tracing::info!(
+                "kernel write-watch askings per frame by outcome: failed {:.0} calls {:.1} ms; nothing written {:.0} calls {:.1} ms; written {:.0} calls {:.1} ms {:.0} pages",
+                o[0][0], o[0][1] / 1e6, o[1][0], o[1][1] / 1e6, o[2][0], o[2][1] / 1e6, o[2][2]
+            );
+            let site: Vec<String> = ["other", "ahead", "flush", "rest", "writes"]
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    let v: [[f64; 2]; 3] = std::array::from_fn(|k| std::array::from_fn(|m| crate::watch::KERNEL_SITE[i][k][m].swap(0, Ordering::Relaxed) as f64 / frames));
+                    format!("{name} failed {:.0}/{:.1} ms, clean {:.0}/{:.1} ms, written {:.0}/{:.1} ms", v[0][0], v[0][1] / 1e6, v[1][0], v[1][1] / 1e6, v[2][0], v[2][1] / 1e6)
+                })
+                .collect();
+            tracing::info!("kernel write-watch askings per frame by caller (calls/time): {}", site.join("; "));
+            let t: [[f64; 2]; 5] = std::array::from_fn(|b| std::array::from_fn(|i| crate::watch::KERNEL_ASK_TIMES[b][i].swap(0, Ordering::Relaxed) as f64 / frames));
+            tracing::info!(
+                "kernel write-watch askings per frame by duration (calls/ms): <5 us {:.0}/{:.1}; <20 us {:.0}/{:.1}; <100 us {:.0}/{:.1}; <1 ms {:.0}/{:.1}; longer {:.1}/{:.1}",
+                t[0][0], t[0][1] / 1e6, t[1][0], t[1][1] / 1e6, t[2][0], t[2][1] / 1e6, t[3][0], t[3][1] / 1e6, t[4][0], t[4][1] / 1e6
+            );
+            let lk: [f64; 2] = std::array::from_fn(|i| crate::ram::lazy::KNOWN[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            if lk[0] + lk[1] > 0.0 {
+                tracing::info!("lazy chunks before announced writes per frame (VICTORY_LAZY_KNOWN): {:.0} known committed by their bits, {:.0} asked about", lk[0], lk[1]);
+            }
+            tracing::info!(
+                "pages found written by askings that then failed, noted written all the same, per frame: {:.1}",
+                crate::watch::ORPHANS_NOTED.swap(0, Ordering::Relaxed) as f64 / frames
+            );
+        }
+    }
+    {
+        // VICTORY_DIRTY_CENSUS=1: what the pages the kernel named written were.
+        let c: [f64; 6] = std::array::from_fn(|i| crate::watch::DIRTY_CENSUS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        if c[0] > 0.0 {
+            let map = std::mem::take(&mut *crate::watch::DIRTY_BY_MIB.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+            let mut top: Vec<(usize, [u64; 3])> = map.iter().map(|(&k, &v)| (k, v)).collect();
+            top.sort_by_key(|&(_, v)| std::cmp::Reverse(v[0]));
+            let mut runs: Vec<(usize, usize, [u64; 3])> = Vec::new();
+            for (&mib, v) in &map {
+                match runs.last_mut() {
+                    Some(r) if r.1 == mib => {
+                        r.1 = mib + 1;
+                        (0..3).for_each(|i| r.2[i] += v[i]);
+                    }
+                    _ => runs.push((mib, mib + 1, *v)),
+                }
+            }
+            runs.sort_by_key(|r| std::cmp::Reverse(r.2[0]));
+            let shown: Vec<String> = runs
+                .iter()
+                .take(12)
+                .map(|r| format!("{:#x}+{}M {:.0} (again {:.0}, last frame {:.0})", r.0 << 20, r.1 - r.0, r.2[0] as f64 / frames, r.2[1] as f64 / frames, r.2[2] as f64 / frames))
+                .collect();
+            tracing::info!(
+                "dirty census per frame (VICTORY_DIRTY_CENSUS=1): {:.0} pages of 4 KiB named written; landed by us {:.0}; named again this frame {:.0}; named last frame {:.0}; older {:.0}; first time {:.0}; {} MiB touched in {} runs; top runs: {}",
+                c[0], c[1], c[2], c[3], c[4], c[5], map.len(), runs.len(), shown.join("; ")
+            );
         }
     }
     {
         // Every build: memory nobody tells us about, compared before it is taken (VICTORY_UNWATCHED_DIFF).
-        let u: [f64; 2] = std::array::from_fn(|i| crate::shadow::UNWATCHED[i].swap(0, Ordering::Relaxed) as f64 / frames / 1e6);
+        let u: [f64; 3] = std::array::from_fn(|i| crate::shadow::UNWATCHED[i].swap(0, Ordering::Relaxed) as f64 / frames / 1e6);
         if u[0] > 0.0 {
-            tracing::info!("unwatched memory compared before it is taken per frame (VICTORY_UNWATCHED_DIFF=1): {:.1} MB compared, {:.1} MB differed and went up", u[0], u[1]);
+            tracing::info!("unwatched memory compared before it is taken per frame (VICTORY_UNWATCHED_DIFF=1): {:.1} MB compared, {:.1} MB differed and went up, {:.1} ms all threads", u[0], u[1], u[2]);
         }
     }
     {

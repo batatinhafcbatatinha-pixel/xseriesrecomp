@@ -223,7 +223,8 @@ pub fn switched(switch: &str) -> Option<bool> {
 /// What the frame is at (`copystat::phase`), for the sampling profiler.
 #[cfg(all(windows, feature = "diagnostics"))]
 pub fn frame_phase() -> u32 {
-    copystat::phase()
+    // 0x100: a kernel write-watch asking has waited half a millisecond or more.
+    copystat::phase() | if watch::asking_long() { 0x100 } else { 0 }
 }
 
 /// Frames the title has begun (its frame waits that ended), for logs.

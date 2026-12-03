@@ -45,6 +45,100 @@ pub(crate) const CHUNK: usize = 64 << 10;
 
 /// The ranges, by start: (end, protection asked).
 static RANGES: RwLock<BTreeMap<usize, (usize, u32)>> = RwLock::new(BTreeMap::new());
+
+/// Moved (under [`RANGES`]' write lock) whenever a range is added or cut.
+static GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the switch that keeps [`DONE`] is on (`VICTORY_LAZY_KNOWN`, on
+/// unless `0`; read once).
+///
+/// [`commit`] and [`check_committed`] run before every write of ours or the
+/// kernel's into title memory (`crate::watch::writing`, `landing`,
+/// `kernel_writing`) and asked Windows about every region of the range each
+/// time, though nearly all of it was committed long before: some 27 ms a
+/// frame of threads' time in `VirtualQuery` (16 in `commit`, 10 in the
+/// check; run 807), and the queries crowded the address space's lock the
+/// write-watch askings wait for. With the switch a 64 KiB chunk whose lazy
+/// part was committed is remembered here, and asked about no more until its
+/// range changes.
+fn known_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_KNOWN").is_none_or(|v| v != "0"))
+}
+
+/// The 64 KiB chunks whose part in lazy ranges is committed: a bit each, in
+/// pieces made on first use and never freed (as `crate::watch`'s `Landed`).
+/// A bit is set only after the commit, and only if no range was added or cut
+/// since the ranges were read ([`GEN`]); [`reserved`] and [`cut`] clear the
+/// bits of the chunks they touch, under the write lock.
+struct Done([std::sync::atomic::AtomicPtr<[AtomicU64; Done::WORDS]>; Done::PIECES]);
+
+impl Done {
+    /// Chunks of a piece: 2^18 (16 GiB of addresses), in 4,096 words.
+    const CHUNKS: usize = 1 << 18;
+    const WORDS: usize = Done::CHUNKS / 64;
+    /// 2^47 bytes of addresses.
+    const PIECES: usize = 1 << 13;
+
+    fn word(&self, chunk: usize, make: bool) -> Option<&AtomicU64> {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        let place = self.0.get(chunk / Done::CHUNKS)?;
+        let mut piece = place.load(Acquire);
+        if piece.is_null() {
+            if !make {
+                return None;
+            }
+            let made: Box<[AtomicU64; Done::WORDS]> = Box::new([const { AtomicU64::new(0) }; Done::WORDS]);
+            let made = Box::into_raw(made);
+            piece = match place.compare_exchange(std::ptr::null_mut(), made, AcqRel, Acquire) {
+                Ok(_) => made,
+                Err(there) => {
+                    // SAFETY: made just now, and another thread's is there.
+                    drop(unsafe { Box::from_raw(made) });
+                    there
+                }
+            };
+        }
+        // SAFETY: a piece, which is never freed.
+        Some(unsafe { &(&*piece)[chunk % Done::CHUNKS / 64] })
+    }
+
+    fn has(&self, chunk: usize) -> bool {
+        self.word(chunk, false).is_some_and(|w| w.load(Ordering::Acquire) >> (chunk % 64) & 1 != 0)
+    }
+
+    fn set(&self, chunk: usize) {
+        if let Some(w) = self.word(chunk, true) {
+            w.fetch_or(1 << (chunk % 64), Ordering::AcqRel);
+        }
+    }
+
+    /// Clears the chunks `[at, end)` touches.
+    fn clear(&self, at: usize, end: usize) {
+        if end <= at {
+            return;
+        }
+        for chunk in at / CHUNK..end.div_ceil(CHUNK) {
+            if let Some(w) = self.word(chunk, false) {
+                w.fetch_and(!(1 << (chunk % 64)), Ordering::AcqRel);
+            }
+        }
+    }
+}
+
+static DONE: Done = Done([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Done::PIECES]);
+
+/// Sets the bit of `chunk` if the ranges are as they were at `era`.
+fn mark_done(chunk: usize, era: u64) {
+    let _ranges = RANGES.read().unwrap_or_else(|e| e.into_inner());
+    if GEN.load(Ordering::Acquire) == era {
+        DONE.set(chunk);
+    }
+}
+
+/// Chunks found committed by the bits, and chunks asked about, since the
+/// last frame line.
+pub(crate) static KNOWN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static ANY: AtomicBool = AtomicBool::new(false);
 
 /// Bytes noted lazily; bytes committed by touch, by kernel writes and calls;
@@ -89,6 +183,8 @@ pub fn reserved(at: usize, len: usize, protect: u32) {
     let mut ranges = RANGES.write().unwrap_or_else(|e| e.into_inner());
     cut(&mut ranges, at, end);
     ranges.insert(at, (end, protect));
+    DONE.clear(at, end);
+    GEN.fetch_add(1, Ordering::AcqRel);
     ANY.store(true, Ordering::Release);
     BOOKS[0].fetch_add(len as u64, Ordering::Relaxed);
     install();
@@ -96,6 +192,8 @@ pub fn reserved(at: usize, len: usize, protect: u32) {
 
 /// Takes `[from, to)` out of `ranges`, keeping what lies outside it.
 fn cut(ranges: &mut BTreeMap<usize, (usize, u32)>, from: usize, to: usize) {
+    DONE.clear(from, to);
+    GEN.fetch_add(1, Ordering::AcqRel);
     let over: Vec<(usize, (usize, u32))> = ranges
         .range(..to)
         .filter(|&(&s, &(e, _))| e > from && s < to)
@@ -172,6 +270,10 @@ pub fn commit(at: usize, len: usize) {
         return;
     }
     let end = at.saturating_add(len);
+    if known_on() {
+        commit_known(at, end);
+        return;
+    }
     let parts: Vec<(usize, usize, u32)> = {
         let ranges = RANGES.read().unwrap_or_else(|e| e.into_inner());
         ranges
@@ -201,6 +303,52 @@ pub fn commit(at: usize, len: usize) {
     }
 }
 
+/// [`commit`] with the bits ([`known_on`]): each 64 KiB chunk of `[at, end)`
+/// in a lazy range and not known committed has its whole lazy part committed
+/// (as a fault does), then is known.
+fn commit_known(at: usize, end: usize) {
+    // (Chunk, its part in a lazy range, protection), for the chunks not known.
+    let (era, todo): (u64, Vec<(usize, usize, usize, u32)>) = {
+        let ranges = RANGES.read().unwrap_or_else(|e| e.into_inner());
+        let era = GEN.load(Ordering::Acquire);
+        let mut todo = Vec::new();
+        let mut known = 0u64;
+        for (&s, &(e, p)) in ranges.range(..end).filter(|(_, (e, _))| *e > at) {
+            for chunk in s.max(at) / CHUNK..e.min(end).div_ceil(CHUNK) {
+                if DONE.has(chunk) {
+                    known += 1;
+                    continue;
+                }
+                let (lo, hi) = ((chunk * CHUNK).max(s), ((chunk + 1) * CHUNK).min(e));
+                todo.push((chunk, lo, hi, p));
+            }
+        }
+        KNOWN[0].fetch_add(known, Ordering::Relaxed);
+        (era, todo)
+    };
+    KNOWN[1].fetch_add(todo.len() as u64, Ordering::Relaxed);
+    for (chunk, lo, hi, protect) in todo {
+        match commit_reserved(lo & !0xfff, hi.next_multiple_of(0x1000), protect) {
+            Some(n) => {
+                BOOKS[1].fetch_add(n as u64, Ordering::Relaxed);
+                // Only a chunk wholly inside one range is known by its bit:
+                // the part of an edge chunk in a neighbouring range may be
+                // reserved still.
+                if lo == chunk * CHUNK && hi == (chunk + 1) * CHUNK {
+                    mark_done(chunk, era);
+                }
+            }
+            None => {
+                static FAILED: AtomicU64 = AtomicU64::new(0);
+                let n = FAILED.fetch_add(1, Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    tracing::error!(n, at = format_args!("{lo:#x}"), len = hi - lo, "lazy: a range could not be committed before a write into it");
+                }
+            }
+        }
+    }
+}
+
 /// Bytes of `[at, at + len)` that lie in lazy ranges and are still only
 /// reserved: what a write that does not fault (the kernel's) would fail on.
 /// Every entry point that announces such a write ([`commit`]'s callers) must
@@ -216,9 +364,14 @@ pub(crate) fn uncommitted(at: usize, len: usize) -> usize {
         ranges.range(..end).filter(|(_, (e, _))| *e > at).map(|(&s, &(e, _))| (s.max(at), e.min(end))).collect()
     };
     let mut bytes = 0;
+    let known = known_on();
     for (from, to) in parts {
         let mut p = from;
         while p < to {
+            if known && DONE.has(p / CHUNK) {
+                p = (p / CHUNK + 1) * CHUNK;
+                continue;
+            }
             let Some(m) = query(p) else { break };
             let run_end = (m.BaseAddress as usize + m.RegionSize).min(to);
             if m.State == MEM_RESERVE {
@@ -274,9 +427,9 @@ unsafe extern "system" fn on_fault(info: *mut windows_sys::Win32::System::Diagno
         return CONTINUE_SEARCH;
     }
     let at = record.ExceptionInformation[1];
-    let found = {
+    let (found, era) = {
         let Ok(ranges) = RANGES.try_read() else { return CONTINUE_SEARCH };
-        holding(&ranges, at)
+        (holding(&ranges, at), GEN.load(Ordering::Acquire))
     };
     let Some((start, end, protect)) = found else { return CONTINUE_SEARCH };
     let (lo, hi) = chunk(at, start, end);
@@ -284,6 +437,14 @@ unsafe extern "system" fn on_fault(info: *mut windows_sys::Win32::System::Diagno
         Some(n) if n > 0 => {
             BOOKS[1].fetch_add(n as u64, Ordering::Relaxed);
             BOOKS[2].fetch_add(1, Ordering::Relaxed);
+            if known_on() && lo == at / CHUNK * CHUNK && hi == lo + CHUNK {
+                // (A try: the handler must not wait for a writer.)
+                if let Ok(_ranges) = RANGES.try_read()
+                    && GEN.load(Ordering::Acquire) == era
+                {
+                    DONE.set(at / CHUNK);
+                }
+            }
             CONTINUE_EXECUTION
         }
         // Committed already (a guard's fault, or another thread's commit
@@ -383,6 +544,38 @@ mod tests {
         // Freed: forgotten.
         forget(at, 0);
         assert!(holding(&RANGES.read().unwrap(), at + 3 * CHUNK).is_none());
+        // SAFETY: our own reservation, whole.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// A chunk committed is known by its bit and not asked about again; a
+    /// decommit and a new lazy commit of it forget the bit, and the next
+    /// announced write commits it again.
+    #[test]
+    fn a_known_chunk_is_forgotten_when_its_range_changes() {
+        let _watch = crate::test_serial::watch();
+        use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let len = 2 * CHUNK;
+        // SAFETY: a reservation of our own.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert_ne!(at, 0);
+        reserved(at, len, PAGE_READWRITE);
+        assert!(!DONE.has(at / CHUNK));
+        commit(at + 10, 20);
+        assert!(page_committed(at) && page_committed(at + CHUNK - 4096), "the whole chunk");
+        assert!(DONE.has(at / CHUNK) && !DONE.has(at / CHUNK + 1));
+        assert_eq!(uncommitted(at, CHUNK), 0);
+        // The title gives the chunk back and commits it anew, lazily.
+        // SAFETY: our own reservation.
+        assert_ne!(unsafe { VirtualFree(at as *mut _, CHUNK, MEM_DECOMMIT) }, 0);
+        forget(at, CHUNK);
+        reserved(at, CHUNK, PAGE_READWRITE);
+        assert!(!DONE.has(at / CHUNK), "a new range forgets its chunks");
+        assert_eq!(uncommitted(at, CHUNK), CHUNK);
+        commit(at, 1);
+        assert!(page_committed(at));
+        assert_eq!(uncommitted(at, CHUNK), 0);
+        forget(at, 0);
         // SAFETY: our own reservation, whole.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }

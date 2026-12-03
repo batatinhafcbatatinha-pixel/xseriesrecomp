@@ -477,10 +477,13 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
+            // (Made by `XMemVirtualAlloc`, lazily when big: its range goes.)
+            victory_gpu::title_lazy_forget(address as usize, 0);
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }
         if WATCHED_ALLOCS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(address as usize)) {
+            victory_gpu::title_lazy_forget(address as usize, 0);
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }

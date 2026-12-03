@@ -837,9 +837,54 @@ thread_local! {
 /// ([`crate::adapt::ask`]).
 fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     if crate::adapt::on() {
-        return crate::adapt::ask(first, last, kernel_written_raw);
+        let answer = crate::adapt::ask(first, last, kernel_written_raw);
+        if answer.is_none() {
+            let orphans = crate::adapt::take_orphans();
+            if !orphans.is_empty() {
+                orphans_noted(&orphans);
+            }
+        }
+        return answer;
     }
     kernel_written_raw(first, last)
+}
+
+/// When the kernel asking now under way began ([`since_base_ns`]), 0 for
+/// none: for the profile's phase (an asking that has waited long).
+static ASKING_SINCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn since_base_ns() -> u64 {
+    static BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    BASE.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+}
+
+/// Whether a kernel asking has been under way for half a millisecond or more.
+pub(crate) fn asking_long() -> bool {
+    let since = ASKING_SINCE.load(std::sync::atomic::Ordering::Relaxed);
+    since != 0 && since_base_ns().saturating_sub(since) >= 500_000
+}
+
+/// The kernel's askings since the last frame line by how long each took
+/// (under 5, 20, 100, 1000 microseconds, more): calls and nanoseconds.
+pub(crate) static KERNEL_ASK_TIMES: [[std::sync::atomic::AtomicU64; 2]; 5] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 5];
+
+/// Pages the kernel named written (and reset) in an asking that failed as a
+/// whole ([`crate::adapt::take_orphans`]), since the last frame line.
+pub(crate) static ORPHANS_NOTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Notes pages found written by a failed asking's earlier calls, as an
+/// asking of their own (as [`wrote`] does for ours): the copies over them
+/// take them again. The caller holds the range ([`Asking`]); no journal
+/// lock is held here.
+fn orphans_noted(pages: &[(usize, u16)]) {
+    ORPHANS_NOTED.fetch_add(pages.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    note_hot(pages);
+    let (now, entries) = note_all(pages);
+    let mut j = journal_mut();
+    j.memo.clear();
+    j.stand(now);
+    j.bucket(now, entries);
 }
 
 /// [`kernel_written`], every block asked.
@@ -848,6 +893,32 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
 /// MiB covered, pages found written.
 pub(crate) static KERNEL_ASKS: [[std::sync::atomic::AtomicU64; 4]; 4] =
     [const { [const { std::sync::atomic::AtomicU64::new(0) }; 4] }; 4];
+
+/// The kernel's write-watch askings since the last frame-rate line by how
+/// they ended (failed, nothing written, pages found): calls, nanoseconds,
+/// pages found.
+pub(crate) static KERNEL_ASK_KIND: [[std::sync::atomic::AtomicU64; 3]; 3] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 3];
+
+thread_local! {
+    /// Which caller the kernel askings of this thread are made for (see
+    /// [`KERNEL_SITE`]).
+    static SITE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `f` with this thread's askings counted for `site`.
+fn at_site<T>(site: u8, f: impl FnOnce() -> T) -> T {
+    let before = SITE.replace(site);
+    let out = f();
+    SITE.set(before);
+    out
+}
+
+/// The kernel's askings since the last frame line by caller (other, ask
+/// ahead, flush, the submission's rest, a copy's own `writes`) and outcome
+/// (failed, nothing written, written): calls and nanoseconds.
+pub(crate) static KERNEL_SITE: [[[std::sync::atomic::AtomicU64; 2]; 3]; 5] =
+    [const { [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 3] }; 5];
 
 pub(crate) fn kernel_written_raw(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
@@ -863,6 +934,7 @@ pub(crate) fn kernel_written_raw(first: usize, last: usize) -> Option<Vec<(usize
         let started = std::time::Instant::now();
         let census = crate::access::on().then(std::time::Instant::now);
         let timed = std::time::Instant::now();
+        ASKING_SINCE.store(since_base_ns().max(1), std::sync::atomic::Ordering::Relaxed);
         // SAFETY: the answer buffer holds `count` entries.
         let failed = unsafe {
             GetWriteWatch(
@@ -874,6 +946,7 @@ pub(crate) fn kernel_written_raw(first: usize, last: usize) -> Option<Vec<(usize
                 &mut granularity,
             )
         } != 0;
+        ASKING_SINCE.store(0, std::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         {
             tally(10, u64::from(failed));
@@ -891,7 +964,25 @@ pub(crate) fn kernel_written_raw(first: usize, last: usize) -> Option<Vec<(usize
             KERNEL_ASKS[bucket][0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KERNEL_ASKS[bucket][1].fetch_add(timed.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             KERNEL_ASKS[bucket][2].fetch_add((bytes >> 20) as u64, std::sync::atomic::Ordering::Relaxed);
-            KERNEL_ASKS[bucket][3].fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed);
+            KERNEL_ASKS[bucket][3].fetch_add(if failed { 0 } else { count as u64 }, std::sync::atomic::Ordering::Relaxed);
+            // By outcome: failed, found nothing, found written pages.
+            let kind = if failed { 0 } else if count == 0 { 1 } else { 2 };
+            KERNEL_ASK_KIND[kind][0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            KERNEL_ASK_KIND[kind][1].fetch_add(timed.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            KERNEL_ASK_KIND[kind][2].fetch_add(if failed { 0 } else { count as u64 }, std::sync::atomic::Ordering::Relaxed);
+            let ns = timed.elapsed().as_nanos() as u64;
+            let slot = match ns {
+                n if n < 5_000 => 0,
+                n if n < 20_000 => 1,
+                n if n < 100_000 => 2,
+                n if n < 1_000_000 => 3,
+                _ => 4,
+            };
+            KERNEL_ASK_TIMES[slot][0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            KERNEL_ASK_TIMES[slot][1].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+            let site = usize::from(SITE.get()).min(4);
+            KERNEL_SITE[site][kind][0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            KERNEL_SITE[site][kind][1].fetch_add(timed.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         }
         if failed {
             return None;
@@ -910,6 +1001,9 @@ pub(crate) fn kernel_written_raw(first: usize, last: usize) -> Option<Vec<(usize
             tally(0, 1);
             tally(1, ((last - first) * (PAGE >> 10)) as u64);
         }
+        if dirty_census() {
+            dirty_census_note(&found[..count]);
+        }
         let mut pages: Vec<(usize, u16)> = Vec::new();
         for &at in &found[..count] {
             let (page, part) = (at / PAGE, 1u16 << (at % PAGE / KERNEL_PAGE));
@@ -920,6 +1014,67 @@ pub(crate) fn kernel_written_raw(first: usize, last: usize) -> Option<Vec<(usize
         }
         Some(pages)
     })
+}
+
+/// Whether the 4 KiB pages the kernel names written (and resets) are sorted by
+/// what else is known of them (`VICTORY_DIRTY_CENSUS=1`; a measurement: off
+/// unless exactly `1`, read once). See [`DIRTY_CENSUS`].
+fn dirty_census() -> bool {
+    crate::asked_for!("VICTORY_DIRTY_CENSUS")
+}
+
+/// Since the last frame line, the pages the kernel named written: all; of
+/// them landed by us this frame or the one before; named already this frame
+/// (reset more than once a frame); named in the frame before (written every
+/// frame); named some frame before that; never named before.
+pub(crate) static DIRTY_CENSUS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// The frame each 4 KiB page was last named written in ([`dirty_census`]).
+static DIRTY_SEEN: Landed = Landed([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Landed::PIECES]);
+
+/// Pages named written since the last frame line by MiB of address, with the
+/// count of them named again in the same frame and in the frame before.
+pub(crate) static DIRTY_BY_MIB: Mutex<BTreeMap<usize, [u64; 3]>> = Mutex::new(BTreeMap::new());
+
+fn dirty_census_note(found: &[usize]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let frame = crate::frame::current();
+    let (now, before) = (Landed::stamp(frame), Landed::stamp(frame.saturating_sub(1)));
+    let mut c = [0u64; 6];
+    let mut by: Vec<(usize, usize)> = Vec::with_capacity(found.len());
+    for &at in found {
+        let page = at / KERNEL_PAGE;
+        c[0] += 1;
+        if LANDED.since(page, frame.saturating_sub(1), frame) {
+            c[1] += 1;
+        }
+        let seen = DIRTY_SEEN.get(page);
+        let class = if seen == now {
+            2
+        } else if seen == before && frame > 0 {
+            3
+        } else if seen != 0 {
+            4
+        } else {
+            5
+        };
+        c[class] += 1;
+        DIRTY_SEEN.note(page, frame);
+        by.push((at >> 20, class));
+    }
+    for (i, n) in c.into_iter().enumerate() {
+        DIRTY_CENSUS[i].fetch_add(n, Relaxed);
+    }
+    let mut map = DIRTY_BY_MIB.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (mib, class) in by {
+        let e = map.entry(mib).or_default();
+        e[0] += 1;
+        if class == 2 {
+            e[1] += 1;
+        } else if class == 3 {
+            e[2] += 1;
+        }
+    }
 }
 
 /// Ranges of one submission closer than this are asked about together:
@@ -983,7 +1138,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
             last = last.max(pieces[k].1);
             k += 1;
         }
-        ask_run(&pieces[i..k], &mut asked, &mut written);
+        at_site(1, || ask_run(&pieces[i..k], &mut asked, &mut written));
         i = k;
     }
     note_hot(&written);
@@ -1055,7 +1210,7 @@ pub(crate) fn ask_flush(ranges: &[(usize, usize)]) {
             last = last.max(pieces[k].1);
             k += 1;
         }
-        crate::adapt::parallel_scope(|| ask_pieces(&pieces[i..k], &mut asked, &mut written));
+        at_site(2, || crate::adapt::parallel_scope(|| ask_pieces(&pieces[i..k], &mut asked, &mut written)));
         i = k;
     }
     if asked.is_empty() {
@@ -1399,7 +1554,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
             None => ahead.iter().any(|&(a, b)| a <= first && last <= b),
         };
         if !covered
-            && let Some(pages) = kernel_written(first, last)
+            && let Some(pages) = at_site(3, || kernel_written(first, last))
         {
             written.extend(pages);
             ahead.push((first, last));
@@ -1863,7 +2018,7 @@ fn writes_by(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize
         INSIDE[usize::from(refused)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     answered(Answer::Kernel);
-    let pages = match if refused { None } else { kernel_written(first, last) } {
+    let pages = match if refused { None } else { at_site(4, || kernel_written(first, last)) } {
         Some(pages) => pages,
         None => {
             guards_asked = true;
@@ -2310,6 +2465,16 @@ thread_local! {
 /// nanoseconds of that; and those that went the locked way after all.
 #[cfg(feature = "diagnostics")]
 static FAULTS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// Whether a write fault waiting for another thread's opening of its block
+/// asks about the protection at a few spaced moments (`VICTORY_FAULT_WAIT_SPACED`;
+/// on unless `0`, read once) instead of between every 64 spins. Asked or
+/// not, the wait ends when the block is writable or after 100 microseconds,
+/// as before; a write made again on a block still read-only faults again.
+fn fault_wait_spaced() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FAULT_WAIT_SPACED").is_none_or(|v| v != "0"))
+}
 
 /// Opens guarded block `block` for a write fault without the guards' lock
 /// ([`unlocked`]); whether it is writable now. `false`: the caller opens it
@@ -3479,6 +3644,16 @@ impl Landed {
         if at.load(Relaxed) != stamp {
             at.store(stamp, Relaxed);
         }
+    }
+
+    /// The stamp of `page`'s last note, 0 for never.
+    fn get(&self, page: usize) -> u32 {
+        let Some(place) = self.0.get(page / Landed::PAGES) else {
+            return 0;
+        };
+        // SAFETY: null, or a piece, which is never freed.
+        unsafe { place.load(std::sync::atomic::Ordering::Acquire).as_ref() }
+            .map_or(0, |piece| piece[page % Landed::PAGES].load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// Whether `page` was noted in a frame from `since` on, up to `now`.
@@ -5077,15 +5252,32 @@ pub(crate) fn install() {
             // Another thread is opening it so: writable in a few
             // microseconds, with no lock waited for.
             let began = std::time::Instant::now();
+            // The protection is asked about at a few moments only
+            // (`VICTORY_FAULT_WAIT_SPACED`, on unless `0`): asked between
+            // every 64 spins, the title's threads faulting on one block
+            // made 9 ms a frame of `VirtualQuery` calls (run 807), each a
+            // turn of the address space's lock the opening thread's
+            // `VirtualProtect` waits behind.
+            let spaced = fault_wait_spaced();
+            let mut next_us = if spaced { 2 } else { 0 };
             while OPENING.any(block, block + 1) && began.elapsed().as_micros() < 100 {
-                if writable(at) {
-                    #[cfg(feature = "diagnostics")]
-                    crate::faultbook::note(crate::faultbook::What::Open, block, began.elapsed().as_nanos() as usize, 0);
-                    return EXCEPTION_CONTINUE_EXECUTION;
+                let now_us = began.elapsed().as_micros();
+                if now_us >= next_us {
+                    if writable(at) {
+                        #[cfg(feature = "diagnostics")]
+                        crate::faultbook::note(crate::faultbook::What::Open, block, began.elapsed().as_nanos() as usize, 0);
+                        return EXCEPTION_CONTINUE_EXECUTION;
+                    }
+                    if spaced {
+                        next_us = (now_us * 2).max(now_us + 4);
+                    }
                 }
                 for _ in 0..64 {
                     std::hint::spin_loop();
                 }
+            }
+            if spaced && writable(at) {
+                return EXCEPTION_CONTINUE_EXECUTION;
             }
             #[cfg(feature = "diagnostics")]
             FAULTS[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);

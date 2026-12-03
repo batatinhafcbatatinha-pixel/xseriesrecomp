@@ -849,7 +849,18 @@ fn ask_timed(first: usize, last: usize, raw: Raw) -> Option<Vec<(usize, u16)>> {
         pages = asked_together(calls, raw)?;
     } else {
         for (a, b) in calls {
-            pages.extend(raw(a, b)?);
+            match raw(a, b) {
+                Some(found) => pages.extend(found),
+                None => {
+                    // The calls before this one reset what they found: kept
+                    // for the caller ([`take_orphans`]), or those writes were
+                    // lost to every later asking.
+                    if !pages.is_empty() {
+                        ORPHANS.with(|o| o.borrow_mut().append(&mut pages));
+                    }
+                    return None;
+                }
+            }
         }
     }
     add(C::Asked, (asked * BLOCK) as u64);
@@ -875,6 +886,20 @@ fn ask_timed(first: usize, last: usize, raw: Raw) -> Option<Vec<(usize, u16)>> {
         }
     }
     Some(merged)
+}
+
+thread_local! {
+    /// Pages found written (and so reset by the kernel) by the calls of an
+    /// asking a later call of which failed ([`ask`] answers `None`).
+    static ORPHANS: std::cell::RefCell<Vec<(usize, u16)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The pages [`ask`] found written on this thread before it answered `None`
+/// (an asking over hot runs of which a later one failed: a range across two
+/// reservations). The kernel has cleared their bits: the caller notes them
+/// written, or no asking would ever name those writes.
+pub(crate) fn take_orphans() -> Vec<(usize, u16)> {
+    ORPHANS.with(|o| std::mem::take(&mut *o.borrow_mut()))
 }
 
 /// The most read-only blocks between two hot runs that one asking of the

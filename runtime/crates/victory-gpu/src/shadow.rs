@@ -3825,6 +3825,19 @@ fn land_echo() -> bool {
 /// bytes a landing was noted in that were the title's too.
 pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Whether [`Shadow::copy_differing`] compares title memory with the CPU's
+/// side in one pass where it lies (`VICTORY_UNWATCHED_ONEPASS`, on unless
+/// `0`; read once), instead of reading it into a buffer through
+/// `crate::host::copy_mapped` and comparing that: the 21 MB block compared
+/// twice a frame took some 6 ms of the submitting thread (run 807, 5.4%).
+/// The same bytes differ and are taken either way. Not while held pieces are
+/// guarded (`crate::host::lazy_land::guards_on`): their reads go through
+/// `copy_mapped`'s fetches.
+fn unwatched_one_pass() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UNWATCHED_ONEPASS").is_none_or(|v| v != "0"))
+}
+
 /// `VICTORY_UNWATCHED_DIFF=1`: a copy in the card's memory whose title memory
 /// nobody tells us about (no write watch, no guards: the host heap's blocks
 /// the title asks for, above 2^40) is not copied in and sent up whole at each
@@ -3841,7 +3854,7 @@ pub(crate) fn unwatched_diff() -> bool {
 
 /// Since the last frame-rate line: bytes [`unwatched_diff`] compared, and
 /// bytes of them that differed and went up.
-pub(crate) static UNWATCHED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+pub(crate) static UNWATCHED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// `VICTORY_LAND_ECHO_CARD=1`: [`land_echo`] for copies with no CPU side
 /// ([`Shadow::cpu_less`]), which have nothing to compare a landing with. When
@@ -7698,15 +7711,50 @@ impl Shadow {
         if from >= to {
             return 0;
         }
+        let timed = std::time::Instant::now();
         // Read in pieces of 256 KiB (a copy that small would go through the
         // kernel 4 KiB at a time), compared page by page.
         const PIECE: usize = 256 << 10;
         let mut runs: Vec<(usize, usize)> = Vec::new();
+        // One pass (`VICTORY_UNWATCHED_ONEPASS`): title memory compared with
+        // the CPU's side where it lies, 32 bytes at a time, the differing
+        // records put over the CPU's side (`crate::safecopy::changed_wide`),
+        // with no copy of it into a buffer first.
+        let one_pass = unwatched_one_pass() && crate::safecopy::on() && !crate::host::lazy_land::guards_on();
         TITLE.with_borrow_mut(|title| {
             title.resize(PIECE, 0);
             let mut at = from;
             while at < to {
                 let end = ((at / PIECE + 1) * PIECE).min(to);
+                if one_pass {
+                    let records = (end - at) / 32;
+                    let mut bits = vec![0u64; records.div_ceil(64)];
+                    // SAFETY: the CPU's side holds `[at, end)` at its offset, and
+                    // the parts of a refresh lie apart (as below); title memory
+                    // faults leave through the failing exit.
+                    let (whole, _) = unsafe { crate::safecopy::changed_wide(at as *const u8, self.cpu().add(at - start), records, &mut bits) };
+                    for (w, &word) in bits.iter().enumerate() {
+                        let mut word = word;
+                        while word != 0 {
+                            let r = w * 64 + word.trailing_zeros() as usize;
+                            word &= word - 1;
+                            let (lo, hi) = (at + r * 32, at + r * 32 + 32);
+                            let page_lo = (lo / KERNEL_PAGE * KERNEL_PAGE).max(at);
+                            let page_hi = ((hi - 1) / KERNEL_PAGE * KERNEL_PAGE + KERNEL_PAGE).min(end);
+                            match runs.last_mut() {
+                                Some(last) if last.1 >= page_lo => last.1 = last.1.max(page_hi),
+                                _ => runs.push((page_lo, page_hi)),
+                            }
+                        }
+                    }
+                    if whole && (end - at) % 32 == 0 {
+                        at = end;
+                        continue;
+                    }
+                    // A page could not be read, or bytes past the last
+                    // record: the piece the old way too (what was put in
+                    // already now compares equal).
+                }
                 let piece = &mut title[..end - at];
                 // (Pages that are not there read as zeros.)
                 crate::host::copy_mapped(piece.as_mut_ptr(), at as *const u8, end - at, false);
@@ -7720,7 +7768,7 @@ impl Shadow {
                     if held != now {
                         held.copy_from_slice(now);
                         match runs.last_mut() {
-                            Some(last) if last.1 == page => last.1 = next,
+                            Some(last) if last.1 >= page => last.1 = last.1.max(next),
                             _ => runs.push((page, next)),
                         }
                     }
@@ -7737,6 +7785,7 @@ impl Shadow {
         }
         UNWATCHED[0].fetch_add((to - from) as u64, Ordering::Relaxed);
         UNWATCHED[1].fetch_add(copied as u64, Ordering::Relaxed);
+        UNWATCHED[2].fetch_add(timed.elapsed().as_nanos() as u64, Ordering::Relaxed);
         copied
     }
 
@@ -8417,6 +8466,39 @@ mod land_tests {
 
     /// Memory that stays (`crate::watch` knows its addresses): private, or a
     /// view noted as the runtime notes the title's.
+    /// Unwatched memory compared before it is taken: the pages with a
+    /// changed byte (one at a page's end, one record across two pages) are
+    /// taken whole and nothing else; the CPU's side then equals title memory,
+    /// and a second compare takes nothing.
+    #[test]
+    fn unwatched_memory_takes_the_pages_that_differ() {
+        use super::KERNEL_PAGE;
+        assert!(crate::safecopy::on());
+        const LEN: usize = 64 * KERNEL_PAGE + 100;
+        let title = memory(LEN.next_multiple_of(KERNEL_PAGE), false);
+        // SAFETY: committed memory of ours.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(title as *mut u8, LEN) };
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = (i * 7 % 251) as u8;
+        }
+        let Some(shadow) = copy_of(title, LEN) else {
+            return; // no host GPU
+        };
+        // The CPU's side starts as zeros: everything differs.
+        assert_eq!(shadow.copy_differing(title, title + LEN), LEN);
+        assert_eq!(shadow.copy_differing(title, title + LEN), 0);
+        bytes[3 * KERNEL_PAGE - 1] ^= 0xff;
+        bytes[10 * KERNEL_PAGE - 2] ^= 0x55;
+        bytes[10 * KERNEL_PAGE + 3] ^= 0x55;
+        bytes[LEN - 1] ^= 1;
+        let taken = shadow.copy_differing(title, title + LEN);
+        assert_eq!(taken, 3 * KERNEL_PAGE + 100, "pages 2, 9, 10 and the last part");
+        // SAFETY: the CPU's side, LEN bytes.
+        let cpu = unsafe { std::slice::from_raw_parts(shadow.cpu(), LEN) };
+        assert!(cpu == &bytes[..], "the CPU's side holds the title's bytes");
+        assert_eq!(shadow.copy_differing(title + 5, title + LEN - 3), 0);
+    }
+
     fn memory(len: usize, view: bool) -> usize {
         use windows_sys::Win32::System::Memory as mem;
         // SAFETY: plain allocations of our own.
