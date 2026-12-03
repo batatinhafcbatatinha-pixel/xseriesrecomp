@@ -11169,6 +11169,16 @@ fn submit_split_line(frames: f64) {
             );
         }
     }
+    if victory_shader::emit::group_merge() > 0 {
+        let d: [f64; 3] = std::array::from_fn(|i| crate::draw::GROUP_MERGED_DISPATCHES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        tracing::info!(
+            "group merge (VICTORY_GROUP_MERGE): {} programs made so; their direct dispatches a frame by console groups a host group: one {:.0}, two {:.0}, four or more {:.0}",
+            victory_shader::emit::GROUP_MERGED.load(Ordering::Relaxed),
+            d[0],
+            d[1],
+            d[2]
+        );
+    }
     {
         // Every build: memory nobody tells us about, compared before it is taken (VICTORY_UNWATCHED_DIFF).
         let u: [f64; 3] = std::array::from_fn(|i| crate::shadow::UNWATCHED[i].swap(0, Ordering::Relaxed) as f64 / frames / 1e6);

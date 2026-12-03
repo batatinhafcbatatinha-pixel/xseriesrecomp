@@ -1736,6 +1736,12 @@ impl State {
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
         }
+        // One console group a host group and no limit, unless a direct
+        // dispatch says otherwise ([`Self::dispatch`]): an indirect one runs as
+        // many host groups as its arguments say, each one console group.
+        if kind == victory_shader::emit::USER_GROUP_MERGE {
+            return 1 << 24 | 0x00ff_ffff;
+        }
         if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
             return match self.roots_ref(compute).get(usize::from(slot)) {
                 Some(&Root::View(address)) if kind == USER_ROOT_ADDRESS => address as u32,
@@ -3952,6 +3958,29 @@ impl State {
                 self.roots_held.forget_param(true, param);
             }
         }
+        // Several console groups in a host group (`VICTORY_GROUP_MERGE`): the
+        // host's groups along X divided, and the program told how many of the
+        // console's there are and how many a host group runs.
+        let x = match merge_word(p) {
+            Some((param, word, most)) if most > 1 && x > 0 => {
+                // As many console groups a host group as leave at least
+                // `group_merge_min` host groups: fewer groups than the card
+                // keeps at once gain no waves, and leave multiprocessors idle.
+                let total = u64::from(y) * u64::from(z);
+                let mut k = most;
+                while k > 1 && u64::from(x.div_ceil(k)) * total < group_merge_min() {
+                    k /= 2;
+                }
+                if k > 1 {
+                    // SAFETY: an open list; the root signature has the word.
+                    unsafe { list.list.SetComputeRoot32BitConstant(param, x.min(0x00ff_ffff) | k << 24, word) };
+                    self.roots_held.forget_param(true, param);
+                }
+                GROUP_MERGED_DISPATCHES[usize::from(k >= 2) + usize::from(k >= 4)].fetch_add(1, Ordering::Relaxed);
+                x.div_ceil(k)
+            }
+            _ => x,
+        };
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         if crate::work::counting() {
@@ -5746,6 +5775,30 @@ fn dispatch_groups(threads: [u32; 3], size: [u32; 3]) -> [u32; 3] {
 
 /// Where a compute pipeline's user data has a word the host computes: the
 /// root parameter and the dword in it.
+/// Dispatches of programs made to run several console groups in a host group
+/// since the last frame line, by the groups a host group ran: one, two, four
+/// or more (`VICTORY_GROUP_MERGE`).
+pub(crate) static GROUP_MERGED_DISPATCHES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// The fewest host groups a merged dispatch leaves (`VICTORY_GROUP_MERGE_MIN`,
+/// 192 unless set; read once): a GA10x keeps 16 groups on each of its
+/// multiprocessors (256 on a card of 16), so below that one-wave groups are all
+/// resident already and merging them only leaves multiprocessors idle.
+fn group_merge_min() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_GROUP_MERGE_MIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(192))
+}
+
+/// A compute pipeline made to run several console groups in a host group:
+/// the root parameter and dword of its word, and the most groups a host group
+/// runs (`victory_shader::emit::USER_GROUP_MERGE`).
+fn merge_word(p: &HostPipeline) -> Option<(u32, u32, u32)> {
+    let stage = p.stages.first().filter(|_| p.compute)?;
+    let (param, _) = stage.user_data?;
+    let word = stage.translated().host.user_data.iter().find(|u| u.root == RootType::Other(victory_shader::emit::USER_GROUP_MERGE))?;
+    Some((param, word.index, word.dword))
+}
+
 fn compute_word(p: &HostPipeline, kind: u32) -> Option<(u32, u32)> {
     let stage = p.stages.first().filter(|_| p.compute)?;
     let (param, _) = stage.user_data?;

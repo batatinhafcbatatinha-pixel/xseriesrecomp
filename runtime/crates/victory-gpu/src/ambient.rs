@@ -278,9 +278,55 @@ void place(uint3 at : SV_DispatchThreadID) {
 #endif
 
 #ifdef GATHER
+// The cells go through group-shared memory 64 at a time, every point of the
+// group summing them in the same order as one by one from the buffer.
+groupshared float4 where_at[64];
+groupshared float4 sent[64];
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void gather(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    float2 size = float2(width, height);
+    bool live = at.x < PX && at.y < PY;
+    uint2 q = min(at.xy, uint2(PX - 1, PY - 1));
+    float3 p = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size);
+    float r2 = 0.25 + 0.0025 * p.z * p.z;
+    float whole = 0;
+    float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
+    for (uint base = 0; base < CELLS; base += 64) {
+        where_at[gi] = cells[CELLS + 1 + base + gi];
+        sent[gi] = cells[base + gi];
+        GroupMemoryBarrierWithGroupSync();
+        for (uint j = 0; j < 64; j++) {
+            float4 c = where_at[j];
+            float3 L = sent[j].rgb;
+            float3 d = c.xyz - p;
+            float dd = dot(d, d);
+            float w = c.w / (dd + r2);
+            float3 dir = d / sqrt(dd + 0.25 * r2);
+            whole += w;
+            toward += w * dir;
+            light += w * L;
+            red += w * L.r * dir;
+            green += w * L.g * dir;
+            blue += w * L.b * dir;
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (!live) return;
+    whole = max(whole, 1e-6);
+    light /= whole;
+    toward /= whole;
+    uint at0 = (at.y * PX + at.x) * 3;
+    points[at0] = float4(red / whole - light.r * toward, light.r);
+    points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
+    points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
+}
+#endif
+
+#ifdef GATHER_OLD
 [RootSignature(RS)]
 [numthreads(8, 2, 1)]
-void gather(uint3 at : SV_DispatchThreadID) {
+void gather_old(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
     float r2 = 0.25 + 0.0025 * p.z * p.z;
@@ -493,6 +539,14 @@ void raise(uint3 at : SV_DispatchThreadID) {
 #endif
 "#;
 
+/// `VICTORY_AMBIENT_GATHER_OLD=1`: the gather pass as before f070b8af (each
+/// point reads every cell from the buffer, groups of 8x2), to tell whether the
+/// card's hangs since come from the group-shared one.
+fn gather_old() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_GATHER_OLD").is_some_and(|v| v == "1"))
+}
+
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS) * 16;
@@ -504,6 +558,7 @@ struct Pass {
     mean: ID3D12PipelineState,
     place: ID3D12PipelineState,
     gather: ID3D12PipelineState,
+    gather_old: ID3D12PipelineState,
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
@@ -536,6 +591,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let mean = pipeline("KEEP", s!("mean"))?;
     let place = pipeline("PLACE", s!("place"))?;
     let gather = pipeline("GATHER", s!("gather"))?;
+    let gather_old = pipeline("GATHER_OLD", s!("gather_old"))?;
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
@@ -546,6 +602,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         mean,
         place,
         gather,
+        gather_old,
         raise,
         air,
         reflect,
@@ -752,7 +809,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             Role::Resolve => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 45, 1);
+                    if gather_old() { run(&pass.gather_old, 20, 45, 1) } else { run(&pass.gather, 20, 12, 1) }
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
@@ -760,7 +817,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 // The points afresh, from this frame's depth: the diffuse
                 // stand-in makes them later in the frame.
                 run(&pass.place, 8, 9, 1);
-                run(&pass.gather, 20, 45, 1);
+                if gather_old() { run(&pass.gather_old, 20, 45, 1) } else { run(&pass.gather, 20, 12, 1) }
                 run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
         }

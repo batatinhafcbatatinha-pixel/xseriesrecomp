@@ -150,6 +150,7 @@ fn lowered_counted(
         root_indexed_views: res.root_indexed_views,
         wave_pairs: false,
         wave_form: String::new(),
+        group: Default::default(),
     })
 }
 
@@ -292,6 +293,7 @@ fn on_64_lanes(native: &NativeProgram, p: &ir::Program) -> HostShader {
         root_indexed_views: res.root_indexed_views,
         wave_pairs: false,
         wave_form: String::new(),
+        group: Default::default(),
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -827,6 +829,7 @@ fn lowered_with_wave(
         root_indexed_views: res.root_indexed_views,
         wave_pairs: false,
         wave_form: String::new(),
+        group: Default::default(),
     };
     (lowered.wave_size, shader)
 }
@@ -2215,5 +2218,101 @@ fn proven_writes_keep_the_values_other_lanes_read() {
             }
         }
         eprintln!("pairs {pairs}: {off_selects} -> {on_selects} guard selects; the console's values with and without the switch");
+    }
+}
+
+/// Several console groups in one host group (`VICTORY_GROUP_MERGE`): a program of 32 threads
+/// stores its global index + 1 at that index. Made to run four console groups in a host group,
+/// it stores the same as made plainly, for counts of console groups that are and are not a
+/// multiple of four, and run one console group a host group (an indirect dispatch's word).
+#[test]
+fn merged_groups_store_what_plain_ones_do() {
+    // s5 holds the group's number along X (TGID_X_EN); copied to s6 before the prologue's
+    // own use of s5.
+    let body = [
+        0x7E04_0206, // v_mov_b32 v2, s6
+        0x3406_0485, // v_lshlrev_b32 v3, 5, v2
+        0x4A06_0700, // v_add_nc_u32 v3, v0, v3
+        0x3402_0682, // v_lshlrev_b32 v1, 2, v3
+        0x4A08_0681, // v_add_nc_u32 v4, 1, v3
+        0x38 << 26 | 0x1C << 18 | 0x1000,
+        0x80 << 24 | 2 << 16 | 4 << 8 | 1, // buffer_store_dword v4, v1, s[8:11], 0 offen
+    ];
+    let mut native = native_of(&body, false, 32);
+    let mut code = 0xBE86_0305u32.to_le_bytes().to_vec(); // s_mov_b32 s6, s5
+    code.extend_from_slice(&native.code);
+    native.code = code;
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 |= 1 << 7;
+    }
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let plain = lowered(&native, &p, &HashSet::new()).expect("lower");
+    let merged = super::shader::with_group_merge(4, || lowered(&native, &p, &HashSet::new())).expect("lower merged");
+    let word = merged
+        .user_data
+        .iter()
+        .find(|u| u.root == RootType::Other(super::USER_GROUP_MERGE))
+        .copied()
+        .expect("the merged program asks for its word");
+    assert_eq!(word.dword, 4);
+    assert!(!plain.user_data.iter().any(|u| u.root == RootType::Other(super::USER_GROUP_MERGE)));
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut merged.dxil.clone()).expect("DXIL validation failed");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else { return };
+    let (Ok((root_p, pso_p)), Ok((root_m, pso_m))) = (host.compute_pipeline(&plain), host.compute_pipeline(&merged)) else {
+        return;
+    };
+    let run = |root, pso, constants: Vec<u32>, groups: u32, words: u32| {
+        host.dispatch(root, pso, &Dispatch { roots: vec![(0, Root::Constants(constants))], views: &[View::RawUav(words)], samplers: &[], groups: [groups, 1, 1] })
+            .expect("dispatch")
+            .remove(0)
+    };
+    for groups in [1u32, 2, 3, 4, 5, 7, 8, 9] {
+        let words = 9 * 32;
+        let expected = run(&root_p, &pso_p, vec![0; plain.user_data_dwords() as usize], groups, words);
+        assert!((0..groups * 32).all(|i| expected[i as usize] == i + 1), "the plain program, {groups} groups");
+        // Four console groups a host group.
+        let mut c = vec![0; merged.user_data_dwords() as usize];
+        c[word.index as usize] = groups | 4 << 24;
+        let got = run(&root_m, &pso_m, c, groups.div_ceil(4), words);
+        assert_eq!(got, expected, "{groups} console groups, four a host group");
+        // One a host group, no limit (an indirect dispatch's word).
+        let mut c = vec![0; merged.user_data_dwords() as usize];
+        c[word.index as usize] = 0x00ff_ffff | 1 << 24;
+        let got = run(&root_m, &pso_m, c, groups, words);
+        assert_eq!(got, expected, "{groups} console groups, one a host group");
+    }
+    eprintln!("ran on the hardware device: merged groups store what plain ones do");
+}
+
+/// `VICTORY_GROUP_MERGE_DIR` (a folder of `.cdxil` containers; with `VICTORY_GROUP_MERGE` set):
+/// how many of its compute programs [`super::translate`] makes merged. A measurement.
+#[test]
+#[ignore]
+fn group_merge_census() {
+    let Some(dir) = std::env::var_os("VICTORY_GROUP_MERGE_DIR") else { return };
+    let (mut compute, mut merged) = (0, 0);
+    let mut why = std::collections::BTreeMap::new();
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        let bytes = std::fs::read(e.path()).unwrap();
+        let Ok(s) = super::translate(&bytes) else { continue };
+        if s.stage != HwStage::Cs || std::env::var_os("VICTORY_GROUP_MERGE").is_none() {
+            continue;
+        }
+        compute += 1;
+        if s.user_data.iter().any(|u| u.root == RootType::Other(super::USER_GROUP_MERGE)) {
+            merged += 1;
+        } else {
+            let g = s.group;
+            *why.entry(format!("threads {:?} lds {} barrier {}", g.threads, g.lds, g.barrier)).or_insert(0) += 1;
+        }
+    }
+    eprintln!("compute {compute}, merged {merged}");
+    let l: Vec<u64> = super::lower::LEGACY_CENSUS.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
+    eprintln!("legacy products: same {} | constant {} | zero {} | both bounded {} | one bounded {} | neither {}", l[0], l[1], l[2], l[3], l[4], l[5]);
+    for (k, v) in why {
+        eprintln!("  not merged: {v} x {k}");
     }
 }

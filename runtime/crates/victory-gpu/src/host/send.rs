@@ -74,9 +74,45 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
+const RUNS: &str = r#"
+#define RS "RootConstants(num32BitConstants=2, b0), SRV(t0), UAV(u0)"
+cbuffer Part : register(b0) { uint table; uint count; };
+ByteAddressBuffer memory : register(t0);
+RWByteAddressBuffer card : register(u0);
+// One group a piece of a run: where it goes in the card's copy, where its
+// bytes are in the submission's memory, how many words (256 at most).
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 g : SV_GroupID, uint t : SV_GroupIndex) {
+    if (g.x >= count) return;
+    uint3 e = memory.Load3(table + g.x * 16u);
+    for (uint i = t; i < e.z; i += 64u) {
+        card.Store(e.x + i * 4u, memory.Load(e.y + i * 4u));
+    }
+}
+"#;
+
 struct Pass {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    /// [`RUNS`], with [`runs_limit`].
+    runs: Option<ID3D12PipelineState>,
+}
+
+/// Runs of the sends up to this many bytes (`VICTORY_SEND_RUNS=<bytes>`; 0,
+/// off, unless set; read once), of whole words, are stored by one dispatch a
+/// copy ([`RUNS`]) in pieces of 256 words, not each by a copy command of its
+/// own: some 1,700 copy commands a frame, 5.1 ms of the card for ~16 MB
+/// (capture of run 837), each crossing the bus on its own.
+fn runs_limit() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_SEND_RUNS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+/// Whether a run of `len` bytes at offset `at` goes by the runs' dispatch.
+fn scattered(at: usize, len: usize) -> bool {
+    let most = runs_limit();
+    most > 0 && len <= most && at.is_multiple_of(4) && len.is_multiple_of(4)
 }
 
 fn pass(host: &Host) -> Option<&'static Pass> {
@@ -99,7 +135,24 @@ fn pass(host: &Host) -> Option<&'static Pass> {
                 })
                 .ok()?;
             name(&pso, || "victory: changed words sent to the card".into());
-            Some(Pass { root, pso })
+            let runs = if runs_limit() > 0 {
+                compile(RUNS, windows::core::s!("main"), windows::core::s!("cs_5_1")).ok().and_then(|code| {
+                    let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).ok()?;
+                    let pso: ID3D12PipelineState = host
+                        .device
+                        .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                            pRootSignature: std::mem::transmute_copy(&root),
+                            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                            ..Default::default()
+                        })
+                        .ok()?;
+                    name(&pso, || "victory: runs sent to the card".into());
+                    Some(pso)
+                })
+            } else {
+                None
+            };
+            Some(Pass { root, pso, runs })
         }
     })
     .as_ref()
@@ -210,6 +263,9 @@ pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync:
 struct Copy {
     runs: Vec<(usize, u64, usize)>,
     pairs: (u64, u32),
+    /// With [`runs_limit`]: where the table of its scattered runs' pieces is
+    /// in the memory, and how many pieces.
+    pieces: (u64, u32),
 }
 
 /// Where a submission's bytes are taken to.
@@ -250,15 +306,27 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     let short = |&(a, b): &(usize, usize)| short(a, b - a);
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
+    // Per copy: its scattered runs (offset in the copy, in the memory, bytes).
+    let mut scattered_runs: Vec<Vec<(usize, u64, usize)>> = Vec::with_capacity(dirty.len());
     for (_, ranges) in dirty {
         let mut runs = Vec::new();
+        let mut spread = Vec::new();
         for &(a, b) in ranges.iter().filter(|r| !short(r)) {
-            runs.push((a, at, b - a));
+            if scattered(a, b - a) {
+                spread.push((a, at, b - a));
+            } else {
+                runs.push((a, at, b - a));
+            }
             at += ((b - a) as u64).next_multiple_of(16);
         }
         let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
-        copies.push(Copy { runs, pairs: (at, words as u32) });
+        let pairs = (at, words as u32);
         at += (words as u64 * 8).next_multiple_of(16);
+        let n: usize = spread.iter().map(|&(_, _, len)| (len / 4).div_ceil(256)).sum();
+        let pieces = (at, n as u32);
+        at += n as u64 * 16;
+        copies.push(Copy { runs, pairs, pieces });
+        scattered_runs.push(spread);
     }
     if at == 0 {
         return None;
@@ -281,6 +349,29 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             if words > 0 {
                 work.push((from, ranges, to, title));
                 to += words * 8;
+            }
+        }
+    }
+    for (((shadow, _), copy), spread) in dirty.iter().zip(&copies).zip(&scattered_runs) {
+        if spread.is_empty() {
+            continue;
+        }
+        let title = shadow.cpu_less();
+        let from = if title { shadow.span().0 as usize } else { shadow.card_data() as usize };
+        let moves = if title { &mut title_moves } else { &mut moves };
+        moves.extend(spread.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+        let mut entry = (memory.data + copy.pieces.0 as usize) as *mut [u32; 4];
+        for &(a, to, n) in spread {
+            let words = n / 4;
+            let mut done = 0;
+            while done < words {
+                let k = (words - done).min(256);
+                // SAFETY: inside the memory, which has room for every piece's entry.
+                unsafe {
+                    entry.write([(a + done * 4) as u32, (to as usize + done * 4) as u32, k as u32, 0]);
+                    entry = entry.add(1);
+                }
+                done += k;
             }
         }
     }
@@ -385,7 +476,7 @@ impl Own {
                 unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) };
             }
             let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
-            if copy.pairs.1 > 0 {
+            if copy.pairs.1 > 0 || copy.pieces.1 > 0 {
                 if let Some(was) = state {
                     first.push(transition(&shadow.buffer, was, write));
                 }
@@ -397,7 +488,7 @@ impl Own {
             let hashed = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
             if let Some(was) = state
                 && hashed
-                && (!copy.runs.is_empty() || copy.pairs.1 > 0)
+                && (!copy.runs.is_empty() || copy.pairs.1 > 0 || copy.pieces.1 > 0)
             {
                 last.push(transition(&shadow.buffer, was, read));
             }
@@ -424,6 +515,27 @@ impl Own {
                         let constants = [at as u32 + done * 8, n];
                         list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
                         list.Dispatch(n.div_ceil(64), 1, 1);
+                        crate::work::add(crate::work::C::LayerOther, 1);
+                        done += n;
+                    }
+                }
+            }
+            if let Some(pass) = pass(host)
+                && let Some(runs) = &pass.runs
+                && self.copies.iter().any(|c| c.pieces.1 > 0)
+            {
+                list.SetComputeRootSignature(&pass.root);
+                list.SetPipelineState(runs);
+                list.SetComputeRootShaderResourceView(1, source.GetGPUVirtualAddress());
+                for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.pieces.1 > 0) {
+                    list.SetComputeRootUnorderedAccessView(2, shadow.buffer.GetGPUVirtualAddress());
+                    let (table, pieces) = copy.pieces;
+                    let mut done = 0;
+                    while done < pieces {
+                        let n = (pieces - done).min(D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION);
+                        let constants = [table as u32 + done * 16, n];
+                        list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+                        list.Dispatch(n, 1, 1);
                         crate::work::add(crate::work::C::LayerOther, 1);
                         done += n;
                     }

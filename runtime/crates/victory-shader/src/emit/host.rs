@@ -727,6 +727,7 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         root_indexed_views: Vec::new(),
         wave_pairs: false,
         wave_form: String::new(),
+        group: Default::default(),
     }
 }
 

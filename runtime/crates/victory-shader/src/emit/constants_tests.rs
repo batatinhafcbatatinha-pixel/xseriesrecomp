@@ -124,6 +124,7 @@ fn build(byte: u32, in_register: bool) -> HostShader {
         root_indexed_views: Vec::new(),
         wave_pairs: false,
         wave_form: String::new(),
+        group: Default::default(),
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone())

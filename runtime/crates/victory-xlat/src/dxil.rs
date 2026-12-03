@@ -120,6 +120,7 @@ pub fn emit(f: &Func, facts: &Facts) -> Result<HostShader, ShaderError> {
         raw_constants: Vec::new(),
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
+        group: Default::default(),
         wave_pairs: false,
         wave_form: "victory-xlat: one lane".into(),
     })

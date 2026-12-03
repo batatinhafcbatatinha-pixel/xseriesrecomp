@@ -2,7 +2,7 @@
 //! the `dx.op` declarations it calls, its signatures and bound resources,
 //! and the metadata and container that wrap it up (SM 6.6, validator 1.6).
 
-use super::bitcode::{Attr, Md, Module, Ty, V};
+use super::bitcode::{Attr, Bin, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
 /// Where the shader reads its user data: `b0` in this space.
@@ -107,6 +107,37 @@ pub const USER_ROOT_ADDRESS: u32 = 0x104;
 /// the group's width. Asked for by the structure builder's programs
 /// ([`crate::spill::is_spilled`]).
 pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
+/// `RootType::Other` code of a user-data dword the host sets at a dispatch of
+/// a compute program whose host group runs several of the console's groups
+/// ([`group_merge`]): the console's group count along X (low 24 bits) and how
+/// many of its groups each host group runs this dispatch (high 8 bits, 1 to
+/// the metadata's `dword`, which is the most the program was made for). At
+/// any other dispatch (indirect ones) the host sets 1 and no limit: each host
+/// group runs one console group, the others of it leave at once.
+pub const USER_GROUP_MERGE: u32 = 0x107;
+
+thread_local! {
+    /// [`with_group_merge`]: how many console groups one host group runs.
+    static GROUP_MERGE: std::cell::Cell<u32> = const { std::cell::Cell::new(1) };
+    /// What the last [`Shader::finish`] on this thread made: the host's
+    /// thread group, whether it used group-shared memory, group barriers,
+    /// and how many console groups a host group runs.
+    static LAST_FACTS: std::cell::Cell<(Option<[u32; 3]>, bool, bool, u32)> = const { std::cell::Cell::new((None, false, false, 1)) };
+}
+
+/// Runs `f` with compute programs made to run `k` console groups in one host
+/// group (consecutive along X), where [`Shader::merge_factor`] allows.
+pub fn with_group_merge<T>(k: u32, f: impl FnOnce() -> T) -> T {
+    let before = GROUP_MERGE.replace(k.max(1));
+    let out = f();
+    GROUP_MERGE.set(before);
+    out
+}
+
+/// [`LAST_FACTS`].
+pub fn last_facts() -> (Option<[u32; 3]>, bool, bool, u32) {
+    LAST_FACTS.get()
+}
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub mod flags {
@@ -249,6 +280,13 @@ pub struct Shader {
     lds: Option<V>,
     main: V,
     pub entry: usize,
+    /// [`with_group_merge`]'s factor when the shader was made (1: none).
+    merge: u32,
+    /// With a factor above 1: the host's word ([`USER_GROUP_MERGE`]), set by
+    /// the lowering before any thread or group number is asked for.
+    pub merge_word: Option<V>,
+    /// A group barrier was called.
+    barrier_used: bool,
 }
 
 impl Shader {
@@ -304,6 +342,9 @@ impl Shader {
             lds: None,
             main,
             entry,
+            merge: GROUP_MERGE.get(),
+            merge_word: None,
+            barrier_used: false,
         }
     }
 
@@ -329,6 +370,28 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
+        if name == "barrier" {
+            self.barrier_used = true;
+        }
+        if (93..=96).contains(&opcode)
+            && let Some(v) = self.merged_id(block, opcode, args)
+        {
+            return v;
+        }
+        self.op_raw(block, name, attr, ret, opcode, args)
+    }
+
+    /// [`Shader::op`] as the host has it: no thread or group number made
+    /// from a merged group's ([`Shader::merged_id`]).
+    pub fn op_raw(
+        &mut self,
+        block: usize,
+        name: &str,
+        attr: Attr,
+        ret: Ty,
+        opcode: u32,
+        args: &[V],
+    ) -> V {
         let mut params = vec![self.t.i32];
         params.extend(args.iter().map(|&a| self.m.type_of(a)));
         let fty = self.m.func_ty(ret, params);
@@ -339,6 +402,91 @@ impl Shader {
         let mut all = vec![self.m.i32(opcode)];
         all.extend(args);
         self.m.call(block, f, all)
+    }
+
+    /// How many console groups one host group runs: [`with_group_merge`]'s
+    /// factor for a compute program (not a mesh or geometry one), else 1.
+    pub fn merge_factor(&self) -> u32 {
+        if self.threads.is_none() || self.mesh.is_some() || self.geometry.is_some() {
+            return 1;
+        }
+        self.merge
+    }
+
+    /// The thread group the module declares: the console's (as the host
+    /// runs it), or with [`Shader::merge_factor`] k > 1 a row of k of them.
+    fn declared_threads(&self) -> Option<[u32; 3]> {
+        let t = self.threads?;
+        match self.merge_factor() {
+            1 => Some(t),
+            k => Some([t[0] * t[1] * t[2] * k, 1, 1]),
+        }
+    }
+
+    /// With [`Shader::merge_factor`] k > 1 and the host's word set
+    /// ([`Shader::merge_word`]): the program's thread and group numbers
+    /// (`threadId` 93, `groupId` 94, `threadIdInGroup` 95,
+    /// `flattenedThreadIdInGroup` 96) of its console group, made from the
+    /// host group's: thread `f` of the host group is thread `f % n` of
+    /// console group `g * r + f / n`, where `n` is a console group's threads,
+    /// `g` the host group's number along X and `r` the groups a host group
+    /// runs this dispatch (the word's high byte). A console group's threads
+    /// are whole host waves (`n` is a multiple of 32), so wave operations
+    /// see the lanes they did.
+    fn merged_id(&mut self, block: usize, opcode: u32, args: &[V]) -> Option<V> {
+        if self.merge_factor() <= 1 {
+            return None;
+        }
+        let word = self.merge_word?;
+        let t = self.threads?;
+        let c = match (opcode, args.first()) {
+            (96, _) => 0,
+            (_, Some(&a)) => self.m.int_value(a)? as usize,
+            _ => return None,
+        };
+        let i32t = self.t.i32;
+        let n = t[0] * t[1] * t[2];
+        let flat = self.op_raw(block, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+        let nn = self.m.i32(n);
+        let local = self.m.bin(block, Bin::URem, flat, nn);
+        if opcode == 96 {
+            return Some(local);
+        }
+        let l = match c {
+            0 => {
+                let tx = self.m.i32(t[0]);
+                self.m.bin(block, Bin::URem, local, tx)
+            }
+            1 => {
+                let (tx, ty) = (self.m.i32(t[0]), self.m.i32(t[1]));
+                let q = self.m.bin(block, Bin::UDiv, local, tx);
+                self.m.bin(block, Bin::URem, q, ty)
+            }
+            _ => {
+                let txy = self.m.i32(t[0] * t[1]);
+                self.m.bin(block, Bin::UDiv, local, txy)
+            }
+        };
+        if opcode == 95 {
+            return Some(l);
+        }
+        let ck = self.m.i32(c as u32);
+        let host = self.op_raw(block, "groupId.i32", Attr::ReadNone, i32t, 94, &[ck]);
+        let g = if c == 0 {
+            let k24 = self.m.i32(24);
+            let r = self.m.bin(block, Bin::LShr, word, k24);
+            let first = self.m.bin(block, Bin::Mul, host, r);
+            let sub = self.m.bin(block, Bin::UDiv, flat, nn);
+            self.m.bin(block, Bin::Add, first, sub)
+        } else {
+            host
+        };
+        if opcode == 94 {
+            return Some(g);
+        }
+        let tc = self.m.i32(t[c.min(2)]);
+        let base = self.m.bin(block, Bin::Mul, g, tc);
+        Some(self.m.bin(block, Bin::Add, base, l))
     }
 
     /// The handle of the user-data constant buffer, made in the entry block.
@@ -604,6 +752,7 @@ impl Shader {
 
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
+        LAST_FACTS.set((self.threads, self.lds.is_some(), self.barrier_used, self.merge_factor()));
         if self.pixel {
             // Reading a per-vertex value with attributeAtVertex needs a
             // constant input, even when the source declaration was smooth.
@@ -905,7 +1054,7 @@ impl Shader {
             let state = [3, g.max_vertices, 1, 5, 1].map(|n| Some(i32c(&mut self, n)));
             props.push(self.m.md_node(state.to_vec()));
         }
-        if let Some(threads) = self.threads {
+        if let Some(threads) = self.declared_threads() {
             let t = threads.map(|n| Some(i32c(&mut self, n)));
             let t = self.m.md_node(t.to_vec());
             match self.mesh {
@@ -1029,7 +1178,7 @@ impl Shader {
             mesh: self.mesh.map(|m| (m, self.lds_dwords * 4)),
             geometry: self.geometry.map(|g| g.max_vertices),
             bindings: &bindings,
-            threads: self.threads.unwrap_or_default(),
+            threads: self.declared_threads().unwrap_or_default(),
             wave_size: self.wave_size,
         });
         let hash = [0u8; 20];

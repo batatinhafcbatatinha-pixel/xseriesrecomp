@@ -276,6 +276,36 @@ const ON_USE_CACHE: usize = 64;
 const ON_USE_SLOTS: u32 = 256;
 
 /// State of [`super::on_use`] for one host heap ([`HostHeap::on_use`]).
+/// Whether this thread already put title slots `[first, last)` of the heap
+/// at `heap` in its ranges of `frame` (`VICTORY_ON_USE_LOCAL=0`: always asks
+/// the heap's lock). The recording threads noted the same tables draw after
+/// draw, each behind the one lock of the heap: 15.6 % of a recording
+/// thread's time waiting for it (profile of run 849). The ranges of a frame
+/// only grow, so what this thread put there stays there for that frame.
+fn noted_here(heap: usize, frame: u64, first: u32, last: u32) -> bool {
+    const SLOTS: usize = 512;
+    thread_local! {
+        static SEEN: std::cell::RefCell<Vec<(usize, u64, u32, u32)>> = std::cell::RefCell::new(vec![(0, u64::MAX, 0, 0); SLOTS]);
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_ON_USE_LOCAL").is_none_or(|v| v != "0")) {
+        return false;
+    }
+    let key = (heap, frame, first, last);
+    let mut h = (heap as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(first).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    h ^= u64::from(last).rotate_left(29);
+    let at = (h ^ (h >> 31)) as usize % SLOTS;
+    SEEN.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        if seen[at] == key {
+            true
+        } else {
+            seen[at] = key;
+            false
+        }
+    })
+}
+
 struct OnUse {
     /// (frame, title slots draws resolved in that frame, merged).
     ranges: Mutex<(u64, Vec<(u32, u32)>)>,
@@ -4245,7 +4275,11 @@ impl HostHeap {
     /// Draws resolved title slots `[first, last)` through a table
     /// ([`super::on_use`]); the once-a-frame round can leave them out.
     pub(crate) fn note_on_use(&self, first: u32, last: u32) {
-        self.on_use.note_range(crate::frame::current(), first, last);
+        let frame = crate::frame::current();
+        if noted_here(std::ptr::from_ref(self) as usize, frame, first, last) {
+            return;
+        }
+        self.on_use.note_range(frame, first, last);
     }
 
     /// A copy of the ranges drawn in `frame`, so a round takes the lock once

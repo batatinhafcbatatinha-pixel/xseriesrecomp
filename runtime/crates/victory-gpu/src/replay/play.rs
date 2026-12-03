@@ -74,6 +74,8 @@ pub struct Options {
     pub merge_barriers: bool,
     /// Moves between the two shader read states joined (`edit::read_states`).
     pub read_states: bool,
+    /// Root arguments and buffers set again to what they hold left out (`edit::dedup_state`).
+    pub dedup_state: bool,
     pub skip_clamps: bool,
     /// The clamps in batches (`edit::batch_clamps`); 2: carefully.
     pub batch_clamps: u32,
@@ -125,6 +127,7 @@ impl Default for Options {
             no_barriers: false,
             merge_barriers: false,
             read_states: false,
+            dedup_state: false,
             skip_clamps: false,
             batch_clamps: 0,
             skip_hash_passes: false,
@@ -151,6 +154,7 @@ impl Options {
         self.no_barriers
             || self.merge_barriers
             || self.read_states
+            || self.dedup_state
             || self.skip_clamps
             || self.batch_clamps > 0
             || self.skip_hash_passes
@@ -167,6 +171,7 @@ impl Options {
             no_barriers: false,
             merge_barriers: false,
             read_states: false,
+            dedup_state: false,
             skip_clamps: false,
             batch_clamps: 0,
             skip_hash_passes: false,
@@ -2217,7 +2222,7 @@ impl Player {
         let mut batched = edit::Batched::default();
         let mut jobs = Vec::new();
         let mut scratches = Vec::new();
-        let (mut skipped, mut hashed, mut uavs, mut merged, mut reads) = (0, 0, 0, 0, 0);
+        let (mut skipped, mut hashed, mut uavs, mut merged, mut reads, mut deduped) = (0, 0, 0, 0, 0, 0);
         let mut census = [0u64; 7];
         let mut place = 0;
         let mut out = Vec::new();
@@ -2281,6 +2286,10 @@ impl Player {
                     (cmds, n) = edit::read_states(cmds);
                     reads += n;
                 }
+                if o.dedup_state {
+                    (cmds, n) = edit::dedup_state(cmds);
+                    deduped += n;
+                }
                 if o.merge_barriers {
                     (cmds, n) = edit::merge_barriers(cmds);
                     merged += n;
@@ -2322,6 +2331,9 @@ impl Player {
             report.notes.push(format!(
                 "--read-states left out {reads} moves between the shader read states"
             ));
+        }
+        if o.dedup_state {
+            report.notes.push(format!("--dedup-state left out {deduped} root arguments and buffers set again to what they held"));
         }
         report.notes.push(format!(
             "barriers of the frame as recorded: {} calls ({} between two commands that work), {} waits for every              shader write, {} waits on one resource, {} moves between read-only states, {} other moves, {} aliasing",

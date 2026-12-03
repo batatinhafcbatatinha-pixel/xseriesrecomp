@@ -1072,3 +1072,43 @@ mod tests {
         assert_eq!((out, done), (plain, Batched::default()));
     }
 }
+
+/// Leaves out root arguments, index and vertex buffers set again to what they
+/// already hold in the list (`--dedup-state`): the same parameter of the same
+/// root signature, nothing between that changes it. A root signature set anew
+/// forgets its kind's arguments; heaps set anew forget the tables.
+pub fn dedup_state(cmds: Vec<Cmd>) -> (Vec<Cmd>, u32) {
+    use std::collections::HashMap;
+    let mut held: HashMap<(u8, bool, u32, u32), String> = HashMap::new();
+    let mut dropped = 0;
+    let mut out = Vec::with_capacity(cmds.len());
+    for c in cmds {
+        let key = match &c {
+            Cmd::RootSignature { graphics, .. } => {
+                let g = *graphics;
+                held.retain(|k, _| !(k.0 <= 2 && k.1 == g));
+                None
+            }
+            Cmd::Heaps { .. } => {
+                held.retain(|k, _| k.0 != 0);
+                None
+            }
+            Cmd::Table { graphics, param, .. } => Some((0, *graphics, *param, 0)),
+            Cmd::Constants { graphics, param, offset, .. } => Some((1, *graphics, *param, *offset)),
+            Cmd::RootView { graphics, param, .. } => Some((2, *graphics, *param, 0)),
+            Cmd::IndexBuffer { .. } => Some((3, true, 0, 0)),
+            Cmd::VertexBuffers { start, .. } => Some((4, true, *start, 0)),
+            _ => None,
+        };
+        if let Some(key) = key {
+            let text = format!("{c:?}");
+            if held.get(&key) == Some(&text) {
+                dropped += 1;
+                continue;
+            }
+            held.insert(key, text);
+        }
+        out.push(c);
+    }
+    (out, dropped)
+}

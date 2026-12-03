@@ -90,6 +90,7 @@ fn lowered(native: &NativeProgram, plan: bool) -> HostShader {
         root_indexed_views: res.root_indexed_views,
         wave_pairs: false,
         wave_form: String::new(),
+        group: Default::default(),
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();

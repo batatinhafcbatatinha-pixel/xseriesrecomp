@@ -54,6 +54,9 @@ pub(crate) struct Replay {
     /// move to both (as VICTORY_GPU_WORK=2 records the layer's own moves).
     #[arg(long)]
     read_states: bool,
+    /// Root arguments, index and vertex buffers set again to what they hold are left out.
+    #[arg(long)]
+    dedup_state: bool,
     /// Leave out the argument clamps: what they bound is kept from a first run.
     #[arg(long)]
     skip_clamps: bool,
@@ -285,6 +288,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         no_barriers: r.no_barriers,
         merge_barriers: r.merge_barriers,
         read_states: r.read_states,
+        dedup_state: r.dedup_state,
         skip_clamps: r.skip_clamps,
         batch_clamps: r.batch_clamps,
         skip_hash_passes: r.skip_hash_passes,
