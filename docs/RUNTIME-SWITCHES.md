@@ -739,6 +739,21 @@ resources).
 | `VICTORY_UNWATCHED_ONEPASS` | **on** (`0` turns it off) | `Shadow::copy_differing` (`VICTORY_UNWATCHED_DIFF`) compares title memory with the CPU side in place, 32 bytes at a time (`safecopy::changed_wide`), instead of reading it into a buffer first. Not while held pieces are guarded. Measured: the compare of ~40 MB a frame 8.5 -> 5.7-6.6 ms. | `gpu/shadow.rs` `unwatched_one_pass` |
 | `VICTORY_FAULT_WAIT_SPACED` | **on** (`0` turns it off) | A write fault waiting for another thread's opening of its block asks `VirtualQuery` at a few spaced moments instead of every 64 spins. No measurable effect on the frame. | `gpu/watch.rs` `fault_wait_spaced` |
 | `VICTORY_DIRTY_CENSUS` | off | Measurement: the 4 KiB pages the kernel's write watch names written, sorted by what else is known of them (landed by us this frame or the last, named again this frame, named last frame, older) and by MiB of address; one log line a frame-rate line. | `gpu/watch.rs` `dirty_census` |
+| `VICTORY_SEND_RUNS` | off in code; **65536** in the defaults profile | Runs of a send of whole words up to this many bytes are stored by one compute pass a copy (pieces of 256 words in a table in the submission's send memory, `victory: runs sent to the card`) instead of one `CopyBufferRegion` each. About 1,700 copy commands a frame became ~100 dispatches; in a captured frame the sends took 2.8 ms of the card instead of 5.1. | `gpu/host/send.rs` `runs_limit`, `scattered`, `RUNS` |
+| `VICTORY_ON_USE_LOCAL` | **on** (`0` turns it off) | A list-recording thread keeps a small cache of the (heap, frame, slot range) it already noted as used this frame; a repeat skips the heap's lock (it had been 15.6 % of a recording thread's time). The frame time did not change (that wait was not on the critical path). | `gpu/descriptor/host.rs` `noted_here` |
+| `VICTORY_GROUP_MERGE` | off | `<threads>`: a compute program with few threads a group runs several console groups in one host group (adaptive count, `VICTORY_GROUP_MERGE_MIN`, 192 groups). Neutral in the game: most dispatches of a frame are small and already fit. | `shader/emit/shader.rs`, `gpu/draw.rs` `merge_word` |
+| `VICTORY_LEGACY_EXACT` | **on** | A legacy multiply (0 * anything = 0) of a value by itself, or by a finite non-zero constant, is lowered to the plain product or one select. Exact; no measurable change on the card. | `shader/emit/lower.rs` `legacy_mul` |
+| `VICTORY_SHADER_CEILING` | off | Measurement only, wrong results: drops the legacy, quiet, min/max emulations to bound their cost (at most ~3 ms of the card). | `shader/emit/mod.rs` `ceiling` |
+| `VICTORY_AMBIENT_GATHER_OLD` | off | The ambient stand-in's gather pass as it was before it read its cells through group-shared memory (the new one is 2.5 ms a frame cheaper). A control. | `gpu/ambient.rs` |
+
+Defaults profile (`apps/victory/src/profile.rs`) from 2026-12-03: `VICTORY_SUBMIT=3`, `VICTORY_REFRESH_JOIN=late`,
+`VICTORY_CARD_WINDOWS_MB=2048` (was 1024) and `VICTORY_SEND_RUNS=65536`. Measured together on the measuring PC
+(card locked at 1900/5501 MHz, see MEASURING.md): 88.2 and 93.8 ms (two runs) against 94.0-94.4 without
+`REFRESH_JOIN`, and 105 ms with none of them; picture unchanged; RAM within the spread of the base runs.
+
+Replay: `--dedup-state` drops root arguments and buffers set again unchanged (a measurement of the command
+processor's share; ~0 in the test capture). Fix: `adapt` no longer asks `VirtualQuery` again every asking about
+blocks it found unfit to be made read-only (`UNFIT_FRAMES`, 64 frames).
 
 Fix (always on): `adapt::ask_timed` split one asking into several kernel calls; when a later call failed (a range
 across two reservations), the pages the earlier calls had found, which the kernel had already reset, were dropped

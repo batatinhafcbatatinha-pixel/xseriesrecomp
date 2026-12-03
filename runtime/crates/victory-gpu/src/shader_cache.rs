@@ -429,6 +429,9 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_uavs,
         raw_constants,
         root_indexed_views,
+        // (What the translation knew of the group: the runtime reads a merged
+        // program's word from its user data.)
+        group: Default::default(),
     })
 }
 
@@ -478,6 +481,7 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
+            group: Default::default(),
         }
     }
 

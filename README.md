@@ -46,19 +46,23 @@ More detail: [docs/STRUCTURE.md](docs/STRUCTURE.md) (the tree), [docs/ARCHITECTU
 
 ## Measurements
 
-Last release (2026-12-03), one PC (Ryzen 5 3600, 16 GB, RTX 3050 Laptop 8 GB); four runs of one test scene, no
+Last release (2026-12-03), one PC (Ryzen 5 3600, 16 GB, RTX 3050 Laptop 8 GB, the card locked at 1900 MHz core and
+5501 MHz memory, see [docs/MEASURING.md](docs/MEASURING.md)); two runs of one test scene, native 720p render, no
 frame generation, mean of the last 120 s.
 
 | Measure | Value |
 |---|---|
-| Frame time | 110 ms (runs: 109.4, 111.7, 108.9, 110.1) |
-| FPS (no frame generation) | 9.1 |
-| CPU use | 73% |
+| Frame time | 91.0 ms (runs: 88.2, 93.8) |
+| FPS (no frame generation) | 11.0 |
+| CPU use | 82% |
 | GPU use | 94% |
-| RAM (process) | 14.1 GB |
-| VRAM | 6.8 GB |
+| RAM (process) | 14.8 GB |
+| VRAM | 7.5 GB |
 
-Frame time varies about 4 ms from run to run. The card is now the limit (busy ~100 ms a frame).
+Frame time varies about 3 ms from run to run. Against the previous table (110 ms, card at 1350 MHz): the card
+clocks give about 11 ms of it, the new defaults the rest (sends by one pass a copy, 2048 MB of card room for windows
+of title memory, `SUBMIT=3`, `REFRESH_JOIN=late`). RAM and VRAM are higher than before (+0.7 GB each, both within
+16 GB / 8 GB) and are to come down again. The card is the limit (busy ~84 ms a frame).
 
 ## Legal
 

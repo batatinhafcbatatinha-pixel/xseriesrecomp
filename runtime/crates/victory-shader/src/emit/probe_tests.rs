@@ -37,6 +37,7 @@ fn probe() {
             root_indexed_views: Vec::new(),
             wave_pairs: false,
             wave_form: String::new(),
+            group: Default::default(),
         };
         let (root, pso) = match host.compute_pipeline(&shader) {
             Ok(made) => made,

@@ -133,7 +133,7 @@ pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_TEXTURES, TEXTURE_SEEN_DWORDS, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_TEXTURES, TEXTURE_SEEN_DWORDS, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_GROUP_MERGE, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -779,6 +779,20 @@ pub struct HostShader {
     pub wave_pairs: bool,
     /// How the program's waves were lowered, in words (for the log).
     pub wave_form: String,
+    /// A compute program's host thread group and what it uses
+    /// (`VICTORY_GROUP_MERGE`, [`group_merge`]).
+    pub group: GroupFacts,
+}
+
+/// Of a translated compute program: the host's thread group (before
+/// [`group_merge`] widened it), whether it uses group-shared memory or group
+/// barriers, and how many console groups a host group runs (1: one).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GroupFacts {
+    pub threads: Option<[u32; 3]>,
+    pub lds: bool,
+    pub barrier: bool,
+    pub merged: u32,
 }
 
 impl HostShader {
@@ -818,6 +832,78 @@ pub struct UserData {
 /// already translated came out changed (an extra evaluation in each), for
 /// the sake of 9 that did not translate.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    if let Some(hints) = ceiling() {
+        return lower::with_hints(hints, || translate_merged(container));
+    }
+    translate_merged(container)
+}
+
+/// `VICTORY_SHADER_CEILING=<list>` (MEASUREMENT ONLY: the shaders compute WRONG results; for
+/// `victory replay --retranslate`, never a run of the title): what the card would gain if every
+/// emulation of the list were proven unneeded: `legacy` (every legacy product plain), `minmax`
+/// (every min/max the host's own), `quiet` (no guarded write keeps its old value), `all`.
+fn ceiling() -> Option<lower::Hints> {
+    static HINTS: std::sync::OnceLock<Option<lower::Hints>> = std::sync::OnceLock::new();
+    HINTS
+        .get_or_init(|| {
+            let list = std::env::var("VICTORY_SHADER_CEILING").ok()?;
+            let has = |w: &str| list.split(',').any(|x| x.trim() == w || x.trim() == "all");
+            Some(lower::Hints { all_legacy: has("legacy"), all_minmax: has("minmax"), all_quiet: has("quiet"), ..lower::Hints::default() })
+        })
+        .clone()
+}
+
+fn translate_merged(container: &[u8]) -> Result<HostShader, ShaderError> {
+    let first = translate_paired(container);
+    let target = group_merge();
+    if target == 0 {
+        return first;
+    }
+    // A compute program whose host group is one or two waves, with no group
+    // barrier or group-shared memory, made again to run several console groups
+    // in a host group (`shader::with_group_merge`); kept only if that one too
+    // has neither.
+    let Ok(shader) = &first else { return first };
+    let GroupFacts { threads, lds, barrier, .. } = shader.group;
+    let n = threads.map_or(0, |t| t[0] * t[1] * t[2]);
+    let counted = shader.user_data.iter().any(|u| u.root == RootType::Other(USER_DISPATCH_THREADS_X));
+    if shader.stage != HwStage::Cs || lds || barrier || counted || !matches!(n, 32 | 64) || target < 2 * n {
+        return first;
+    }
+    let k = target / n;
+    let merged = shader::with_group_merge(k, || translate_paired(container));
+    match merged {
+        Ok(merged) if !merged.group.lds && !merged.group.barrier && merged.group.merged == k && merged.group.threads == threads => {
+            GROUP_MERGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(merged)
+        }
+        _ => first,
+    }
+}
+
+/// Programs [`translate`] made to run several console groups in a host group.
+pub static GROUP_MERGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `VICTORY_GROUP_MERGE=<threads>` (0, off, unless set; read once): a compute
+/// program whose host group is 32 or 64 threads (one or two of the host's
+/// waves) and uses no group barrier or group-shared memory runs that many
+/// threads in a host group, several of the console's groups (consecutive
+/// along X) in each: the host's limit of 16 groups to a multiprocessor
+/// (GA10x) held such programs to a third of its waves (wave 11's profile:
+/// 27.7% of the samples in shaders stopped exactly there). The program
+/// computes the numbers of its console group from the host group's
+/// (`shader::Shader::merged_id`), and the threads of a console group past
+/// the dispatch leave first; the host divides a dispatch's groups along X
+/// and says how many there are (`shader::USER_GROUP_MERGE`). Part of the
+/// translation: the shader cache keys on it through `VICTORY_SHADER_SWITCHES`.
+pub fn group_merge() -> u32 {
+    static ON: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_GROUP_MERGE").ok().and_then(|v| v.trim().parse().ok()).filter(|&n: &u32| n <= 1024).unwrap_or(0)
+    })
+}
+
+fn translate_paired(container: &[u8]) -> Result<HostShader, ShaderError> {
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))
@@ -1584,6 +1670,7 @@ fn emit_program_plain(
         root_indexed_views: res.root_indexed_views.clone(),
         wave_pairs: l.wave_pairs,
         wave_form: l.wave_form,
+        group: l.group,
     };
     Ok((shader, wave_size))
 }
@@ -2497,6 +2584,7 @@ mod tests {
             root_indexed_views: Vec::new(),
             wave_pairs: false,
             wave_form: String::new(),
+            group: GroupFacts::default(),
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -2512,6 +2600,7 @@ mod tests {
                 root_indexed_views: Vec::new(),
                 wave_pairs: false,
                 wave_form: String::new(),
+                group: GroupFacts::default(),
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -3124,6 +3213,7 @@ mod tests {
             root_indexed_views: Vec::new(),
             wave_pairs: false,
             wave_form: String::new(),
+            group: GroupFacts::default(),
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
@@ -3269,6 +3359,7 @@ mod tests {
             root_indexed_views: Vec::new(),
             wave_pairs: false,
             wave_form: String::new(),
+            group: GroupFacts::default(),
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         let cases: [(u32, u32, u32, u32); 12] = [
@@ -3419,6 +3510,7 @@ mod tests {
                 root_indexed_views: Vec::new(),
                 wave_pairs: false,
                 wave_form: String::new(),
+                group: GroupFacts::default(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -3838,6 +3930,7 @@ mod barycentric_tests {
             root_indexed_views: Vec::new(),
             wave_pairs: false,
             wave_form: String::new(),
+            group: GroupFacts::default(),
         };
         validate(&vs);
         // One triangle covers an 8x8 target, with attribute values 2, 6, 10.
@@ -4084,5 +4177,6 @@ pub fn lower_compute(
         root_indexed_views: res.root_indexed_views.clone(),
         wave_pairs: l.wave_pairs,
         wave_form: l.wave_form,
+        group: l.group,
     })
 }

@@ -1066,6 +1066,33 @@ fn settle(runs: &[(usize, usize)], pages: &[(usize, u16)], raw: Raw) -> Vec<(usi
     late
 }
 
+/// Frames a block found unfit to be made read-only ([`arm`]: not committed
+/// private read-write memory) is not asked about again. Such blocks (the
+/// lazily committed title memory still reserved, views, other protections)
+/// stayed candidates and had Windows asked about them at every asking: some
+/// 2.5 ms a frame of the submitting thread in `VirtualQuery` (run 832). A
+/// block that becomes fit in the meantime is only made read-only later.
+const UNFIT_FRAMES: u64 = 64;
+
+/// Blocks found unfit, by block: the frame they were.
+static UNFIT: Mutex<Option<std::collections::HashMap<usize, u64>>> = Mutex::new(None);
+
+fn unfit_lately(block: usize, frame: u64) -> bool {
+    let unfit = UNFIT.lock().unwrap_or_else(|e| e.into_inner());
+    unfit.as_ref().and_then(|u| u.get(&block)).is_some_and(|&at| frame.saturating_sub(at) < UNFIT_FRAMES)
+}
+
+fn note_unfit(first: usize, end: usize, frame: u64) {
+    let mut guard = UNFIT.lock().unwrap_or_else(|e| e.into_inner());
+    let unfit = guard.get_or_insert_with(std::collections::HashMap::new);
+    if unfit.len() > 1 << 20 {
+        unfit.clear();
+    }
+    for b in first..end.min(first + 4096) {
+        unfit.insert(b, frame);
+    }
+}
+
 /// Makes blocks `[first, last)` read-only where they can be: committed
 /// private read-write memory, no held piece or guard of the guards there.
 /// Returns what was written there since the last asking.
@@ -1077,7 +1104,13 @@ fn arm(first: usize, last: usize, raw: Raw) -> Vec<(usize, u16)> {
     let _held = arming();
     let mut late = Vec::new();
     let mut block = first;
+    let frame_now = now();
     while block < last {
+        // Found unfit lately (`UNFIT_FRAMES`): not asked about again yet.
+        if unfit_lately(block, frame_now) {
+            block += 1;
+            continue;
+        }
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a valid out pointer of the right size.
@@ -1090,6 +1123,7 @@ fn arm(first: usize, last: usize, raw: Raw) -> Vec<(usize, u16)> {
         let fit = info.State == MEM_COMMIT && info.Type == MEM_PRIVATE && info.Protect & !modifiers == PAGE_READWRITE;
         let mut end = last.min(region_end.max(block + 1));
         if !fit {
+            note_unfit(block, end, frame_now);
             block = end;
             continue;
         }

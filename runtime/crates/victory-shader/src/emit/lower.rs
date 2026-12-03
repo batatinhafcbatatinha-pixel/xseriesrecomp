@@ -77,6 +77,8 @@ pub(crate) struct Lowered {
     pub wave_pairs: bool,
     /// Which form of wave a compute program got (`wave_form_name`).
     pub wave_form: String,
+    /// What the module's thread group is and uses ([`super::GroupFacts`]).
+    pub group: super::GroupFacts,
     /// Heap handles made with a non-uniform index.
     #[cfg(test)]
     pub nonuniform_handles: u32,
@@ -168,6 +170,22 @@ fn lower_plain(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
         }
     }
 }
+
+/// Whether legacy products whose operands prove it are lowered with fewer operations, each
+/// form exact (`VICTORY_LEGACY_EXACT`, on unless `0`; read once): a square is a plain
+/// product, and one with a finite constant other than 0 asks only whether the other factor is
+/// 0. The title's shaders hold some 415,000 legacy products, 10% squares and 16% by such a
+/// constant (the test capture's 1,275 programs); each was a product, two compares, an or and a
+/// select. Part of the translation: the shader cache keys on it through
+/// `VICTORY_SHADER_SWITCHES`.
+fn legacy_exact() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LEGACY_EXACT").is_none_or(|v| v != "0"))
+}
+
+/// Legacy products lowered, by their operands: the same value twice, a finite
+/// non-zero constant, a zero constant, both bounded, one bounded, neither.
+pub static LEGACY_CENSUS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// Facts a whole-function analysis outside this module proved about a program's
 /// instructions, by machine offset (`victory-xlat`, wave 11): where the emulation of a
@@ -3066,6 +3084,35 @@ impl<'a> Lower<'a> {
             self.s.m.terminate(done, Term::Ret);
             self.s.entry = body;
         }
+        let k = self.s.merge_factor();
+        if k > 1 && !counted {
+            // Several console groups in one host group (`shader::with_group_merge`):
+            // first, the threads of a console group past the dispatch's leave,
+            // as a whole group (the program has no group barrier).
+            let original = self.s.entry;
+            let t = self.s.threads.expect("compute thread count");
+            let word = self.host_word(RootType::Other(super::shader::USER_GROUP_MERGE), 0, k);
+            let i32t = self.s.t.i32;
+            let flat = self.s.op_raw(original, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+            let x0 = self.s.m.i32(0);
+            let host = self.s.op_raw(original, "groupId.i32", Attr::ReadNone, i32t, 94, &[x0]);
+            let n = self.s.m.i32(t[0] * t[1] * t[2]);
+            let sub = self.s.m.bin(original, Bin::UDiv, flat, n);
+            let k24 = self.s.m.i32(24);
+            let runs_k = self.s.m.bin(original, Bin::LShr, word, k24);
+            let low = self.s.m.i32(0x00ff_ffff);
+            let groups = self.s.m.bin(original, Bin::And, word, low);
+            let first = self.s.m.bin(original, Bin::Mul, host, runs_k);
+            let group = self.s.m.bin(original, Bin::Add, first, sub);
+            let in_run = self.s.m.cmp(original, pred::IULT, sub, runs_k);
+            let in_dispatch = self.s.m.cmp(original, pred::IULT, group, groups);
+            let runs = self.s.m.bin(original, Bin::And, in_run, in_dispatch);
+            let (body, done) = (self.s.m.new_block(), self.s.m.new_block());
+            self.s.m.terminate(original, Term::CondBr(runs, body, done));
+            self.s.m.terminate(done, Term::Ret);
+            self.s.entry = body;
+            self.s.merge_word = Some(word);
+        }
         self.init_budget();
         self.find_coherent();
         let order = crate::ir::reverse_postorder(&p.blocks);
@@ -3195,6 +3242,11 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             early_depth: self.s.flags & flags::EARLY_DEPTH_STENCIL != 0,
             dxil: self.s.finish(),
+            // (After the module is finished: what it made.)
+            group: {
+                let (threads, lds, barrier, merged) = super::shader::last_facts();
+                super::GroupFacts { threads, lds, barrier, merged }
+            },
             user_data,
             samplers: self.samplers,
         })
@@ -4838,6 +4890,27 @@ impl<'a> Lower<'a> {
     /// `0 × anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
+        {
+            // (A census of the products' operands, for measurement: `LEGACY_CENSUS`.)
+            use std::sync::atomic::Ordering::Relaxed;
+            let k = |l: &Self, x: V| l.s.m.float_k(x);
+            let (ka, kb) = (k(self, a), k(self, b));
+            let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
+            let slot = if a == b {
+                0
+            } else if ka.is_some_and(|k| k != 0.0 && k.is_finite()) || kb.is_some_and(|k| k != 0.0 && k.is_finite()) {
+                1
+            } else if ka == Some(0.0) || kb == Some(0.0) {
+                2
+            } else if fa && fb {
+                3
+            } else if fa || fb {
+                4
+            } else {
+                5
+            };
+            LEGACY_CENSUS[slot].fetch_add(1, Relaxed);
+        }
         if self.hinted(|h| h.all_legacy || h.legacy.contains(&HINT_AT.get())) {
             return self.s.m.bin(c, Bin::Mul, a, b);
         }
@@ -4866,10 +4939,26 @@ impl<'a> Lower<'a> {
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         // `VICTORY_SHADER_IR`: a square is no legacy product (a zero's square is +0 too, an
         // infinity's or NaN's is the same either way).
-        if a == b && crate::ir::opt::on() {
+        if a == b && (crate::ir::opt::on() || legacy_exact()) {
             return m;
         }
         let zero = self.s.m.f32(0);
+        if legacy_exact() {
+            // A finite factor other than 0: the product differs from the plain one only where
+            // the other factor is 0 (+0, where the plain one may be -0).
+            let finite = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
+            let other = if finite(self, a) {
+                Some(b)
+            } else if finite(self, b) {
+                Some(a)
+            } else {
+                None
+            };
+            if let Some(x) = other {
+                let z = self.s.m.cmp(c, pred::OEQ, x, zero);
+                return self.s.m.select(c, z, zero, m);
+            }
+        }
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let z = self.s.m.bin(c, Bin::Or, az, bz);

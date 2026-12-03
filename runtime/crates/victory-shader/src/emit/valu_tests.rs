@@ -184,6 +184,7 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
         root_indexed_views: res.root_indexed_views,
         wave_pairs: false,
         wave_form: String::new(),
+        group: Default::default(),
     };
 
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -1924,6 +1925,7 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
         root_indexed_views: Vec::new(),
         wave_pairs: false,
         wave_form: String::new(),
+        group: Default::default(),
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -2137,6 +2139,7 @@ fn build_table_typed_cs(body: &[u32], used: Vec<UsedResource>) -> HostShader {
         root_indexed_views: res.root_indexed_views,
         wave_pairs: false,
         wave_form: String::new(),
+        group: Default::default(),
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -2699,4 +2702,36 @@ fn pipeline_gives_what_the_plain_translation_gives() {
         }
     }
     assert!(differ, "the pipeline changed nothing");
+}
+
+/// The legacy products lowered with fewer operations (`VICTORY_LEGACY_EXACT`): a square and a
+/// product with a finite constant other than 0 give, bit for bit, what the console's
+/// `v_mul_legacy_f32` gives (0 times anything is +0, otherwise the plain product).
+#[test]
+fn short_legacy_products_are_exact() {
+    const MINUS_ONE: u16 = 243;
+    let (a, b) = (vgpr(1), vgpr(2));
+    // v_mul_legacy_f32 v0, literal 2.5, v1 (VOP2 0x07 with a literal source).
+    let literal = vec![0x07 << 25 | u32::from(b as u8) << 9 | 0xFF, 2.5f32.to_bits()];
+    let bodies: [(&str, Vec<u32>, f32); 3] = [
+        ("by itself", vop3(0x107, 0, a, a, 0).to_vec(), f32::NAN),
+        ("by -1", vop3(0x107, 0, a, MINUS_ONE, 0).to_vec(), -1.0),
+        ("by 2.5", literal, 2.5),
+    ];
+    let numbers = [0.0f32, -0.0, 1.0, -1.0, 0.3, -2.5e-7, 3e38, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
+    let legacy = |x: f32, y: f32| if x == 0.0 || y == 0.0 { 0.0f32 } else { x * y };
+    for (name, body, k) in bodies {
+        let shader = build_valu_cs(&body);
+        let cases: Vec<[u32; 4]> = numbers.iter().flat_map(|x| numbers.iter().map(move |y| [x.to_bits(), y.to_bits(), 0, 0])).collect();
+        run_cases(&shader, &cases, |backend, _, [x, y, ..], got| {
+            let (x, y) = (f32::from_bits(x), f32::from_bits(y));
+            let want = match name {
+                "by itself" => legacy(x, x),
+                "by -1" => legacy(x, k),
+                _ => legacy(y, k),
+            };
+            let g = f32::from_bits(got);
+            assert!(got == want.to_bits() || g.is_nan() && want.is_nan(), "{backend}: {name} of {x}, {y}: {g} ({got:#x}), want {want} ({:#x})", want.to_bits());
+        });
+    }
 }
