@@ -257,6 +257,28 @@ fn merged(a: PadState, b: PadState) -> PadState {
 /// when a pad was switched on, it showed its controller-disconnected screen
 /// until the pad was off again. It also keeps a pad the host lists twice (its
 /// own slot and a remapper's) from being two players.
+/// `VICTORY_INPUT_TRACE=1`: a line whenever a host XInput slot answers
+/// differently (connected or not, buttons, left stick), to see whether a
+/// pad another program feeds through XInput reaches the runtime.
+fn input_trace() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("VICTORY_INPUT_TRACE").is_ok_and(|v| v.trim() == "1"));
+    *ON
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn trace_xinput(slot: usize, error: u32, packet: u32, buttons: u16, lx: i16, ly: i16) {
+    use std::sync::Mutex;
+    static LAST: Mutex<[Option<(u32, u16, i16, i16)>; 4]> = Mutex::new([None; 4]);
+    let now = (error, buttons, lx / 4096, ly / 4096);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(seen) = last.get_mut(slot) else { return };
+    if *seen != Some(now) {
+        *seen = Some(now);
+        tracing::info!(slot, error, packet, buttons = format_args!("{buttons:#06x}"), lx, ly, "XInput slot (VICTORY_INPUT_TRACE)");
+    }
+}
+
 fn one_pad() -> bool {
     std::env::var_os("VICTORY_ONE_PAD").is_none_or(|v| v != "0")
 }
@@ -1526,7 +1548,11 @@ mod host {
             }
             let mut state = XINPUT_STATE::default();
             // SAFETY: room for the state.
-            if unsafe { XInputGetState(slot as u32, &mut state) } != 0 {
+            let error = unsafe { XInputGetState(slot as u32, &mut state) };
+            if super::input_trace() {
+                super::trace_xinput(slot, error, state.dwPacketNumber, state.Gamepad.wButtons, state.Gamepad.sThumbLX, state.Gamepad.sThumbLY);
+            }
+            if error != 0 {
                 self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
                 return None;
             }

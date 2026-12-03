@@ -24,7 +24,12 @@ queue between two presents (the first may be the swap chain's own work for
 the frame before). One capture per process. At the frame's first submission
 the card is drained and its memory copied out; before each later one the card
 is drained again and what the CPU changed is written. The title stands still
-meanwhile. `frame recorder: the frame is captured` in the log and `frame.bin`
+meanwhile, and for as long as the capture lives its `QueryPerformanceCounter`
+runs 100 times slower (`victory-gpu/src/title_clock.rs`, served by
+`victory-hle` module `clock`; slower, not stopped, so the title's own timed
+waits still end): a watchdog of the title that ends it after 30 s without
+progress does not see the capture, which took ~90 s on a PC with 16 GB of
+memory. The log says how long the clock was held when the capture ends. `frame recorder: the frame is captured` in the log and `frame.bin`
 in the folder mean it is done; `failed.txt` that it failed.
 
 **Read `notes.txt`**: everything that could not be recorded is listed there
@@ -62,6 +67,7 @@ with the presented one.
 | `--skip-hash-passes` | no compare/rehash passes over card buffers |
 | `--no-barriers` | no unordered-access barriers |
 | `--merge-barriers` | joins barrier calls with no work between them |
+| `--read-states` | moves between the pixel and non-pixel shader read states become one move to both and none after (as `VICTORY_GPU_WORK=2` records the layer's own moves); the report always counts the frame's barriers by kind |
 | `--buffers vram` / `sysmem` | all buffers in the card's / the PC's memory |
 | `--only-buffers <what>` | with `--buffers`: only the buffers all of these match: `name=<text>`, `min=<bytes>`, `max=<bytes>`, `seen=No`, `Cached` or `Combined`, `id=<a>..<b>`, or `!` and one of them (repeatable) |
 | `--listing 3..7` | only writes the frame's buffers and those lists' commands |
@@ -148,6 +154,13 @@ The `--diverge` family runs the recorded copies without the merge.
   and root arguments are.
 - Views replaced during the frame get a heap of their own per submission in
   the replay (64 MB for two million views).
+- Textures the runtime made castable (`VICTORY_ALIAS_VIEW=1`, by
+  `CreateCommittedResource3`, which is not recorded: they show as back buffers)
+  are not marked in the capture; the replay makes every one-channel 32-bit
+  texture castable to the typed 32-bit formats (`play.rs`, `castable`), or the
+  title's views of them in another format (R9G9B9E5) are refused and the card
+  is lost. Each setup step checks the card is still there and says which one
+  lost it.
 - Upload heaps become custom write-combined ones in the replay, as the card
   writes what the CPU wrote.
 - What the CPU changes in memory both see is taken before each submission, by

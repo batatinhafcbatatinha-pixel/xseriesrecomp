@@ -46,16 +46,20 @@ Mais detalhes: [docs/STRUCTURE.md](STRUCTURE.md) (a árvore), [docs/ARCHITECTURE
 
 ## Medições
 
-Última release, um PC (Ryzen 5 3600, 16 GB, RTX 3050 Laptop 8 GB)
+Última release (03/12/2026), um PC (Ryzen 5 3600, 16 GB, RTX 3050 Laptop 8 GB); quatro execuções de uma cena de
+teste, sem geração de quadros, média dos últimos 120 s.
 
 | Medida | Valor |
 |---|---|
-| Tempo de quadro | 110 ms |
-| FPS (sem frame generation) | 9.1 |
-| Uso de CPU | 72% |
-| Uso de GPU | 97% |
-| RAM (processo) | 15.8 GB |
-| VRAM | 6.5 GB |
+| Tempo de quadro | 110 ms (execuções: 109,4, 111,7, 108,9, 110,1) |
+| FPS (sem geração de quadros) | 9,1 |
+| Uso de CPU | 73% |
+| Uso de GPU | 94% |
+| RAM (processo) | 14,1 GB |
+| VRAM | 6,8 GB |
+
+O tempo de quadro varia cerca de 4 ms de uma execução para outra. A placa de vídeo agora é o limite (~100 ms
+ocupada por quadro).
 
 ## Aviso legal
 

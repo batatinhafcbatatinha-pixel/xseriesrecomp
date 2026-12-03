@@ -11,8 +11,8 @@ stalls at scene cuts.
 
 ## Where it stands
 
-Tested on one PC: Windows 11, Ryzen 7 7800X3D, 32 GB RAM, **RTX 4070 SUPER 12 GB**, NVMe SSD; the supported Xbox Series
-build of the title, Series X profile, 2560x1440 output, DLSS Quality. Frame times are the layer's
+Tested on one PC: Windows 11, Ryzen 7 7800X3D, 32 GB RAM, **RTX 4070 SUPER 12 GB**, NVMe SSD; the Xbox Series
+the supported build of the title, Series X profile, 2560x1440 output, DLSS Quality. Frame times are the layer's
 own count, in the opening scenes unless noted.
 
 | | Frame time |

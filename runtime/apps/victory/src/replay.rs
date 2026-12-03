@@ -50,6 +50,10 @@ pub(crate) struct Replay {
     /// Join barrier calls with no work between them.
     #[arg(long)]
     merge_barriers: bool,
+    /// Moves between the pixel and non-pixel shader read states become one
+    /// move to both (as VICTORY_GPU_WORK=2 records the layer's own moves).
+    #[arg(long)]
+    read_states: bool,
     /// Leave out the argument clamps: what they bound is kept from a first run.
     #[arg(long)]
     skip_clamps: bool,
@@ -280,6 +284,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         only_buffers: r.only_buffers,
         no_barriers: r.no_barriers,
         merge_barriers: r.merge_barriers,
+        read_states: r.read_states,
         skip_clamps: r.skip_clamps,
         batch_clamps: r.batch_clamps,
         skip_hash_passes: r.skip_hash_passes,

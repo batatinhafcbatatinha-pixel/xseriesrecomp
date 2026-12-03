@@ -10,6 +10,8 @@
 
 #[cfg(windows)]
 pub mod apu;
+#[cfg(windows)]
+pub mod clock;
 pub mod audio;
 pub mod bink;
 pub mod d3d12x;
@@ -60,6 +62,8 @@ pub(crate) fn all() -> Vec<HleModule> {
     ];
     #[cfg(windows)]
     all.push(apu::module());
+    #[cfg(windows)]
+    all.push(clock::module());
     #[cfg(windows)]
     all.push(media::module());
     #[cfg(windows)]

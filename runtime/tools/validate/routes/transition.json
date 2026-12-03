@@ -1,0 +1,45 @@
+{
+ "name": "transition",
+ "description": "Open a menu, confirm, wait for a scene change, back out. Rebind confirm/menu for the title. ~60 s.",
+ "steps": [
+  {
+   "wait": 3
+  },
+  {
+   "tap": "menu"
+  },
+  {
+   "wait": 2
+  },
+  {
+   "tap": "DOWN"
+  },
+  {
+   "tap": "DOWN"
+  },
+  {
+   "tap": "confirm"
+  },
+  {
+   "wait": 10
+  },
+  {
+   "tap": "confirm"
+  },
+  {
+   "wait": 10
+  },
+  {
+   "tap": "cancel"
+  },
+  {
+   "wait": 2
+  },
+  {
+   "tap": "cancel"
+  },
+  {
+   "wait": 5
+  }
+ ]
+}

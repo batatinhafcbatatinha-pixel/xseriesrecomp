@@ -14,6 +14,8 @@
 mod audio_out;
 mod host;
 mod image_watch;
+#[cfg(test)]
+mod kernel_writers;
 mod port_host;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::frame_phase;

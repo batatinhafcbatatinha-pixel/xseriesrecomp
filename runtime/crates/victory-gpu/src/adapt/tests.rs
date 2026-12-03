@@ -77,6 +77,7 @@ fn until_armed(w: &Watched, block: usize, from: u64) -> u64 {
 
 #[test]
 fn hot_goes_cold_faults_and_is_hot_again() {
+    let _watch = crate::test_serial::watch();
     setup();
     let w = Watched::new(4);
     let base = 10_000;
@@ -122,6 +123,7 @@ fn hot_goes_cold_faults_and_is_hot_again() {
 
 #[test]
 fn immutable_then_written() {
+    let _watch = crate::test_serial::watch();
     setup();
     let w = Watched::new(1);
     let base = 20_000;
@@ -137,6 +139,7 @@ fn immutable_then_written() {
 
 #[test]
 fn a_partial_write_names_only_its_page() {
+    let _watch = crate::test_serial::watch();
     setup();
     let w = Watched::new(2);
     let base = 30_000;
@@ -151,6 +154,7 @@ fn a_partial_write_names_only_its_page() {
 
 #[test]
 fn a_write_just_before_the_guard_keeps_the_block_hot() {
+    let _watch = crate::test_serial::watch();
     setup();
     let w = Watched::new(1);
     let base = 40_000;
@@ -166,6 +170,7 @@ fn a_write_just_before_the_guard_keeps_the_block_hot() {
 
 #[test]
 fn views_are_never_made_read_only() {
+    let _watch = crate::test_serial::watch();
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Memory::{
         CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, UnmapViewOfFile,
@@ -199,6 +204,7 @@ fn views_are_never_made_read_only() {
 
 #[test]
 fn freed_memory_is_opened_and_forgotten() {
+    let _watch = crate::test_serial::watch();
     setup();
     let w = Watched::new(3);
     let base = 60_000;
@@ -223,6 +229,7 @@ fn freed_memory_is_opened_and_forgotten() {
 
 #[test]
 fn a_kernel_write_into_a_cold_block_is_seen() {
+    let _watch = crate::test_serial::watch();
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     setup();
@@ -248,6 +255,7 @@ fn a_kernel_write_into_a_cold_block_is_seen() {
 
 #[test]
 fn a_flapping_block_waits_longer_each_time() {
+    let _watch = crate::test_serial::watch();
     setup();
     let w = Watched::new(1);
     let base = 80_000;
@@ -276,6 +284,7 @@ fn a_flapping_block_waits_longer_each_time() {
 
 #[test]
 fn card_blocks_wait_longer() {
+    let _watch = crate::test_serial::watch();
     setup();
     let w = Watched::new(1);
     let base = 90_000;
@@ -289,6 +298,7 @@ fn card_blocks_wait_longer() {
 
 #[test]
 fn a_note_moves_its_blocks_counter_alone() {
+    let _watch = crate::test_serial::watch();
     setup();
     let w = Watched::new(3);
     w.ask(95_000);
@@ -304,6 +314,7 @@ fn a_note_moves_its_blocks_counter_alone() {
 
 #[test]
 fn remapped_memory_is_opened_and_forgotten() {
+    let _watch = crate::test_serial::watch();
     setup();
     let w = Watched::new(2);
     let base = 96_000;
@@ -323,6 +334,7 @@ fn remapped_memory_is_opened_and_forgotten() {
 
 #[test]
 fn the_watch_answers_read_only_blocks_without_asking_and_sees_their_writes() {
+    let _watch = crate::test_serial::watch();
     setup();
     let w = Watched::new(2);
     let (start, end) = (w.0, w.0 + 2 * BLOCK);
@@ -341,4 +353,140 @@ fn the_watch_answers_read_only_blocks_without_asking_and_sees_their_writes() {
     w.write(1, 4 * KERNEL_PAGE);
     let (_, pages) = crate::watch::writes(start, end, false).expect("write-watched");
     assert!(pages.iter().any(|&(page, at)| page == w.first() + 1 && at > taken), "{pages:?}");
+}
+
+#[test]
+fn neighbours_are_opened_in_one_call() {
+    let _watch = crate::test_serial::watch();
+    setup();
+    let w = Watched::new(6);
+    let base = 70_000;
+    w.ask(base);
+    until_armed(&w, 0, base + 1);
+    let mut taken = Vec::new();
+    for b in 0..6 {
+        let block = w.first() + b;
+        if let Some(p) = piece(block)
+            && take_armed(p, block)
+        {
+            taken.push(block);
+        }
+    }
+    assert_eq!(taken.len(), 6, "all armed together");
+    assert_eq!(open_blocks(&taken, Who::Kernel), 1, "one VirtualProtect for the run");
+    for b in 0..6 {
+        assert_eq!(w.protection(b), PAGE_READWRITE);
+        assert!(!armed(w.first() + b));
+    }
+    // A gap makes two calls.
+    // (The count of blocks read-only is global: these two stand for armed ones.)
+    ARMED_NOW.fetch_add(2, Ordering::Relaxed);
+    assert_eq!(open_blocks(&[w.first(), w.first() + 2], Who::Kernel), 2);
+}
+
+#[test]
+fn locks_count_waits_and_hold_time_with_the_clocks_on() {
+    let _watch = crate::test_serial::watch();
+    static M: Mutex<u32> = Mutex::new(0);
+    setup();
+    let taken = LOCK_STAT[Lock::Deferred as usize][0].load(Ordering::Relaxed);
+    let held = LOCK_STAT[Lock::Deferred as usize][3].load(Ordering::Relaxed);
+    {
+        let mut g = lock(Lock::Deferred, &M);
+        *g += 1;
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(LOCK_STAT[Lock::Deferred as usize][0].load(Ordering::Relaxed) > taken);
+    assert!(LOCK_STAT[Lock::Deferred as usize][3].load(Ordering::Relaxed) >= held + 1_000_000, "held for 2 ms");
+    // A second thread meets it held: a wait. (It says when it is about to
+    // lock; a loaded machine may start it late, so the scene is repeated.)
+    let waits = LOCK_STAT[Lock::Deferred as usize][1].load(Ordering::Relaxed);
+    for _ in 0..20 {
+        let g = lock(Lock::Deferred, &M);
+        let about = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = about.clone();
+        let other = std::thread::spawn(move || {
+            ON_IN_TEST.set(true);
+            flag.store(true, Ordering::SeqCst);
+            drop(lock(Lock::Deferred, &M));
+        });
+        while !about.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        drop(g);
+        other.join().unwrap();
+        if LOCK_STAT[Lock::Deferred as usize][1].load(Ordering::Relaxed) > waits {
+            return;
+        }
+    }
+    panic!("no wait was counted in 20 tries");
+}
+
+#[test]
+fn runs_apart_by_a_few_blocks_are_one_call_with_the_merge_gap() {
+    let runs = [(0, 4), (6, 8), (20, 22), (23, 30)];
+    // No gap: each run its own call.
+    assert_eq!(merge_runs(&runs, 0), runs.to_vec());
+    // Two blocks: the first two join, the third and fourth do (one apart).
+    assert_eq!(merge_runs(&runs, 2), vec![(0, 8), (20, 30)]);
+    // Large: one call over everything, never past the ends.
+    assert_eq!(merge_runs(&runs, 100), vec![(0, 30)]);
+    assert!(merge_runs(&[], 5).is_empty());
+}
+
+#[test]
+fn calls_made_together_answer_in_the_order_of_the_calls() {
+    let _watch = crate::test_serial::watch();
+    setup();
+    let w = Watched::new(8);
+    w.write(1, 0);
+    w.write(5, 8);
+    w.write(7, 16);
+    let f = w.first();
+    let calls = vec![(f, f + 2), (f + 2, f + 4), (f + 4, f + 6), (f + 6, f + 8)];
+    let answer = asked_together(calls, crate::watch::kernel_written_raw).expect("write-watched");
+    let pages: Vec<usize> = answer.iter().map(|p| p.0).collect();
+    assert_eq!(pages, vec![f + 1, f + 5, f + 7]);
+    // Reset by the asking: nothing is found again.
+    assert!(asked_together(vec![(f, f + 4), (f + 4, f + 8)], crate::watch::kernel_written_raw).expect("watched").is_empty());
+}
+
+static FAIL_SECOND_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The kernel's answer, but the second call of each asking fails (a hot run
+/// across two reservations).
+fn fail_second(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
+    if FAIL_SECOND_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 1 {
+        return None;
+    }
+    crate::watch::kernel_written_raw(first, last)
+}
+
+#[test]
+fn a_failed_call_keeps_what_the_calls_before_it_reset() {
+    let _watch = crate::test_serial::watch();
+    setup();
+    let w = Watched::new(3);
+    let base = 60_000;
+    // Blocks 0 and 2 written every frame, 1 quiet until it is made read-only:
+    // the asking is two calls, one per hot run.
+    let mut frame = base;
+    while !armed(w.first() + 1) {
+        w.write(0, 0);
+        w.write(2, 0);
+        w.ask(frame);
+        frame += 1;
+        assert!(frame < base + 2000, "block 1 never made read-only");
+    }
+    assert_eq!(hot_runs(w.first(), w.last()), vec![(w.first(), w.first() + 1), (w.first() + 2, w.first() + 3)]);
+    let _ = take_orphans();
+    w.write(0, 4 * KERNEL_PAGE);
+    w.write(2, 0);
+    FAIL_SECOND_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
+    FRAME_IN_TEST.set(Some(frame));
+    assert!(ask(w.first(), w.last(), fail_second).is_none());
+    // The first call reset block 0's page: it is handed over, not lost.
+    assert_eq!(take_orphans(), vec![(w.first(), 1 << 4)]);
+    assert!(crate::watch::kernel_written_raw(w.first(), w.first() + 1).expect("write-watched").is_empty());
 }

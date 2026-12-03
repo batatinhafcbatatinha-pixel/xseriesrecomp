@@ -575,6 +575,120 @@ pub fn batch_clamps(
     (out, done)
 }
 
+/// The two shader read states `read_states` puts together.
+const SHADER_READS: i32 = 0x40 | 0x80;
+
+/// Moves between the two shader read states (pixel and non-pixel) of a
+/// resource that is only read meanwhile become one move to both, and none
+/// once it is in both (`VICTORY_GPU_WORK=2` does this to the layer's own
+/// moves of title textures). A later move out of the combined state starts
+/// from it, and at the list's end each resource is moved to the state the
+/// recorded list leaves it in, so the lists after it see the same states.
+/// Resources whose moves name different subresources in the list are left
+/// as recorded. How many moves were left out.
+pub fn read_states(cmds: Vec<Cmd>) -> (Vec<Cmd>, u32) {
+    let reads = |s: i32| s != 0 && s & !SHADER_READS == 0;
+    // The subresource each resource's moves name, or none if they differ.
+    let mut subs: HashMap<u32, Option<u32>> = HashMap::new();
+    for c in &cmds {
+        if let Cmd::Barriers { all } = c {
+            for b in all {
+                if let Barrier::Transition { res, sub, .. } = b {
+                    subs.entry(*res).and_modify(|s| if *s != Some(*sub) { *s = None }).or_insert(Some(*sub));
+                }
+            }
+        }
+    }
+    // Per resource: (the state it is in, the state the recorded list has it in).
+    let mut held: HashMap<u32, (i32, i32, i32, u32)> = HashMap::new();
+    let mut out = Vec::with_capacity(cmds.len());
+    let mut left = 0;
+    for c in cmds {
+        let Cmd::Barriers { all } = c else {
+            out.push(c);
+            continue;
+        };
+        let mut kept = Vec::with_capacity(all.len());
+        for b in all {
+            let Barrier::Transition { flags, res, sub, before, after } = b else {
+                kept.push(b);
+                continue;
+            };
+            if flags != 0 || subs.get(&res).copied().flatten().is_none() {
+                kept.push(Barrier::Transition { flags, res, sub, before, after });
+                continue;
+            }
+            let now = held.get(&res).map_or(before, |h| h.0);
+            if reads(now) && reads(after) {
+                if now & after == after {
+                    left += 1;
+                } else {
+                    kept.push(Barrier::Transition { flags, res, sub, before: now, after: now | after });
+                }
+                let to = if now & after == after { now } else { now | after };
+                held.insert(res, (to, after, flags, sub));
+            } else {
+                kept.push(Barrier::Transition { flags, res, sub, before: now, after });
+                held.insert(res, (after, after, flags, sub));
+            }
+        }
+        if !kept.is_empty() {
+            out.push(Cmd::Barriers { all: kept });
+        }
+    }
+    let mut back: Vec<Barrier> = held
+        .into_iter()
+        .filter(|(_, (now, recorded, _, _))| now != recorded)
+        .map(|(res, (now, recorded, flags, sub))| Barrier::Transition { flags, res, sub, before: now, after: recorded })
+        .collect();
+    back.sort_by_key(|b| match b {
+        Barrier::Transition { res, .. } => *res,
+        _ => 0,
+    });
+    if !back.is_empty() {
+        out.push(Cmd::Barriers { all: back });
+    }
+    (out, left)
+}
+
+/// The barriers of a list by what they do: calls, waits for every earlier
+/// shader write, waits on one resource, moves between two read-only states,
+/// other moves, aliasing, and the calls that stand between two commands that
+/// work (the ones that can make the card drain).
+pub fn barrier_census(cmds: &[Cmd]) -> [u64; 7] {
+    const READ_ONLY: i32 = 0x1 | 0x2 | 0x20 | 0x40 | 0x80 | 0x200 | 0x800 | 0x2000;
+    let read = |s: i32| s != 0 && s & !READ_ONLY == 0;
+    let mut n = [0u64; 7];
+    let mut worked = false;
+    let mut pending = false;
+    for c in cmds {
+        match c {
+            Cmd::Barriers { all } => {
+                n[0] += 1;
+                pending = worked;
+                for b in all {
+                    match b {
+                        Barrier::Uav { res, .. } if *res == NONE => n[1] += 1,
+                        Barrier::Uav { .. } => n[2] += 1,
+                        Barrier::Transition { before, after, .. } if read(*before) && read(*after) => n[3] += 1,
+                        Barrier::Transition { .. } => n[4] += 1,
+                        Barrier::Alias { .. } => n[5] += 1,
+                    }
+                }
+            }
+            c if c.works() => {
+                if pending {
+                    n[6] += 1;
+                    pending = false;
+                }
+                worked = true;
+            }
+            _ => {}
+        }
+    }
+    n
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -599,6 +713,71 @@ mod tests {
     }
     fn barriers(all: &[Barrier]) -> Cmd {
         Cmd::Barriers { all: all.to_vec() }
+    }
+
+    #[test]
+    fn read_states_join() {
+        const PS: i32 = 0x80;
+        const NPS: i32 = 0x40;
+        const UAV: i32 = 0x8;
+        let list = vec![
+            barriers(&[moved(7, PS, NPS)]),
+            go(),
+            barriers(&[moved(7, NPS, PS)]),
+            go(),
+            barriers(&[moved(7, PS, NPS)]),
+            go(),
+            barriers(&[moved(7, NPS, UAV)]),
+            go(),
+            barriers(&[moved(7, UAV, PS)]),
+            go(),
+            barriers(&[moved(7, PS, NPS)]),
+        ];
+        let (out, left) = read_states(list);
+        assert_eq!(left, 2);
+        assert_eq!(
+            out,
+            vec![
+                barriers(&[moved(7, PS, PS | NPS)]),
+                go(),
+                go(),
+                go(),
+                barriers(&[moved(7, PS | NPS, UAV)]),
+                go(),
+                barriers(&[moved(7, UAV, PS)]),
+                go(),
+                barriers(&[moved(7, PS, PS | NPS)]),
+                // the state the recorded list leaves it in
+                barriers(&[moved(7, PS | NPS, NPS)]),
+            ]
+        );
+    }
+
+    #[test]
+    fn read_states_leave_other_moves() {
+        let mixed = vec![
+            barriers(&[Barrier::Transition { flags: 0, res: 3, sub: 0, before: 0x80, after: 0x40 }]),
+            barriers(&[moved(3, 0x40, 0x80)]),
+            barriers(&[moved(4, 0x800, 0x40)]),
+            barriers(&[uav(NONE)]),
+        ];
+        let (out, left) = read_states(mixed.clone());
+        assert_eq!(left, 0);
+        assert_eq!(out, mixed);
+    }
+
+    #[test]
+    fn census_of_barriers() {
+        let list = vec![
+            barriers(&[moved(1, 0x80, 0x40)]),
+            go(),
+            barriers(&[uav(NONE), moved(2, 0x8, 0x80)]),
+            barriers(&[uav(5)]),
+            go(),
+            pso(3),
+            go(),
+        ];
+        assert_eq!(barrier_census(&list), [3, 1, 1, 1, 1, 0, 1]);
     }
 
     #[test]

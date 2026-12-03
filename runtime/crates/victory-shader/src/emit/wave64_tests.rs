@@ -1018,10 +1018,10 @@ fn the_console_threads_of_a_two_dimensional_group_are_each_given_once() {
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let lower_with = |ticket: bool| {
-        // SAFETY: tests that read this switch hold ONE_AT_A_TIME
-        unsafe { std::env::set_var("VICTORY_THREAD_TICKET", if ticket { "1" } else { "0" }) };
+        // This thread's choice only: no process-wide switch to race with other tests.
+        lower::TEST_TICKET.set(Some(ticket));
         let shader = lowered_on(&native, &p, &HashSet::new(), 32);
-        unsafe { std::env::remove_var("VICTORY_THREAD_TICKET") };
+        lower::TEST_TICKET.set(None);
         shader.expect("lower")
     };
     let shader = lower_with(true);
@@ -1555,6 +1555,9 @@ fn a_one_dimensional_group_takes_no_wave_base_meeting_when_lean() {
 /// with `VICTORY_SHADER_LEAN`, two without.
 #[test]
 fn two_loads_of_one_page_read_the_directory_once_when_lean() {
+    // Measures its own switch against the translation of today: not the pipeline's forms.
+    crate::ir::opt::TEST_PIPE.set(Some(false));
+    super::lower::TEST_GPU_MEM.set(Some(false));
     let flat = |vdst: u32| [0xDC30_8000, 0x007D_0002 | vdst << 24];
     let mut words = vec![
         0x7E04_0200, // v_mov_b32 v2, s0
@@ -1578,6 +1581,11 @@ fn two_loads_of_one_page_read_the_directory_once_when_lean() {
 /// with `VICTORY_SHADER_LEAN=2` its select is gone; one read where every lane runs keeps it.
 #[test]
 fn a_guarded_value_read_only_under_its_guard_has_no_select_at_level_two() {
+    // Measures its own switch against the translation of today: not the pipeline's forms.
+    // (the counts are of the level alone: not with `VICTORY_SHADER_PROVEN` in the environment)
+    super::proven::TEST_ON.set(Some(false));
+    crate::ir::opt::TEST_PIPE.set(Some(false));
+    super::lower::TEST_GPU_MEM.set(Some(false));
     let head = [
         0x7D86_0000, // v_cmp_le_u32 vcc, s0, v0
         0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
@@ -1644,6 +1652,9 @@ fn lds_accesses_inside_the_allocation_have_no_clamp_with_mem() {
 /// 16-bit floats widened by `v_cvt_f32_f16` and packed halves: no mask before `f16tof32`.
 #[test]
 fn half_widening_takes_no_mask_with_mem() {
+    // Measures its own switch against the translation of today: not the pipeline's forms.
+    crate::ir::opt::TEST_PIPE.set(Some(false));
+    super::lower::TEST_GPU_MEM.set(Some(false));
     let mut w = vec![vop2(0x32, 5, v(0), 0)]; // v_add_f16 v5, v0, v0 (a thread's number: no constants)
     w.extend(stores([5, 5, 5, 5]));
     let native = native_of(&w, false, 64);
@@ -1731,4 +1742,478 @@ fn an_unguarded_load_is_not_branched() {
     ];
     let native = native_of(&words, true, 64);
     assert_eq!(census_with_branch_loads(&native, true), census_with_branch_loads(&native, false));
+}
+
+/// The lowering of `native` on a host of 32-lane waves with `VICTORY_WAVE_EXCHANGE` on or off
+/// (the thread's own setting), validated, and its counts.
+fn exchanged(native: &NativeProgram, on: bool) -> (HostShader, super::census::Census) {
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let was = lower::TEST_EXCHANGE_ONCE.replace(Some(on));
+    // (`VICTORY_WAVE_FORM=1` has its own exchange in place of this one: off here)
+    let form = super::wave_form::TEST_FORM.replace(Some(false));
+    let shader = lowered_on(native, &p, &HashSet::new(), 32);
+    super::wave_form::TEST_FORM.set(form);
+    lower::TEST_EXCHANGE_ONCE.set(was);
+    let shader = shader.expect("lower");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let census = super::census::take(&shader.dxil).expect("counted");
+    (shader, census)
+}
+
+/// Two lane masks read as data in one block, in a group of two console waves of 64 (halves
+/// exchanged through LDS): with `VICTORY_WAVE_EXCHANGE=1` the exchanges take the two buffers
+/// in turn and the block pays one barrier per exchange and one at its end, not two per
+/// exchange.
+#[test]
+fn exchanges_in_one_block_share_their_second_barrier() {
+    let store = |v: u32| [0x38 << 26 | 0x1C << 18, 0x80 << 24 | 2 << 16 | v << 8];
+    let mut words = Vec::new();
+    for (k, s) in [(1u32, 0u32), (3, 1), (5, 2)] {
+        words.push(0x7D86_0000 | s); // v_cmp_le_u32 vcc, s<s>, v0
+        words.push(0x7E00_026A | k << 17); // v_mov_b32 v<k>, vcc_lo
+        words.push(0x7E00_026B | (k + 1) << 17); // v_mov_b32 v<k+1>, vcc_hi
+    }
+    for v in 1..=6 {
+        words.extend(store(v));
+    }
+    let mut native = native_of(&words, true, 128);
+    native.io = StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [128, 1, 1] });
+    let (_, off) = exchanged(&native, false);
+    let (_, on) = exchanged(&native, true);
+    eprintln!("barriers {} -> {}", count(&off, "barrier"), count(&on, "barrier"));
+    assert!(count(&on, "barrier") < count(&off, "barrier"));
+    assert_eq!(count(&on, "lds_store"), count(&off, "lds_store"));
+    assert_eq!(count(&on, "lds_load"), count(&off, "lds_load"));
+}
+
+/// One console wave of 64 (two host waves), one exchange in its last block: nothing writes
+/// the buffer after it, so with `VICTORY_WAVE_EXCHANGE=1` it has no second barrier; the rest
+/// of the program is the same.
+#[test]
+fn an_exchange_nothing_follows_has_no_second_barrier() {
+    let words = [
+        0x7D86_0000, // v_cmp_le_u32 vcc, s0, v0
+        0x7E02_026A, // v_mov_b32 v1, vcc_lo
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16 | 1 << 8, // buffer_store_dword v1, off, s[8:11], 0
+    ];
+    let native = native_of(&words, true, 64);
+    let (off, on) = (exchanged(&native, false).1, exchanged(&native, true).1);
+    assert_eq!(count(&on, "barrier") + 1, count(&off, "barrier"));
+    assert_eq!(count(&on, "total") + 1, count(&off, "total"));
+}
+
+/// A lane mask exchanged in a loop: the next turn's exchange writes the buffer this turn's
+/// read, before any other barrier, so the loop keeps its second barrier (valid DXIL either way).
+#[test]
+fn an_exchange_in_a_loop_keeps_its_second_barrier() {
+    let store = |v: u32| [0x38 << 26 | 0x1C << 18, 0x80 << 24 | 2 << 16 | v << 8];
+    let mut words = vec![
+        0x7E02_0280, // v_mov_b32 v1, 0
+        // loop:
+        0x7D86_0200, // v_cmp_le_u32 vcc, s0, v1
+        0x7E04_026A, // v_mov_b32 v2, vcc_lo
+        0x4A02_0281, // v_add_nc_u32 v1, 1, v1
+        0x8000_8100, // s_add_u32 s0, s0, 1
+        0xBF0A_8400, // s_cmp_lt_u32 s0, 4
+    ];
+    // s_cbranch_scc1 loop (word 1; the offset counts from the next word)
+    let back = 1 - (words.len() as i32 + 1);
+    words.push(0xBF85_0000 | (back as u32 & 0xFFFF));
+    words.extend(store(2));
+    let native = native_of(&words, true, 128);
+    let (off, on) = (exchanged(&native, false).1, exchanged(&native, true).1);
+    eprintln!("loop barriers {} -> {}", count(&off, "barrier"), count(&on, "barrier"));
+    assert!(count(&off, "blocks") > 1, "a loop");
+    assert_eq!(count(&on, "barrier"), count(&off, "barrier"));
+}
+
+/// `native` lowered for a host of 32-lane waves with `VICTORY_WAVE_FORM` on or off for this
+/// thread only, validated when a validator is present, with its counts.
+fn formed(native: &NativeProgram, on: bool) -> (HostShader, super::census::Census) {
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let was = super::wave_form::TEST_FORM.replace(Some(on));
+    let shader = lowered_on(native, &p, &HashSet::new(), 32);
+    super::wave_form::TEST_FORM.set(was);
+    let shader = shader.expect("lower");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let census = super::census::take(&shader.dxil).expect("counted");
+    (shader, census)
+}
+
+/// One console wave of `threads` threads whose lanes cross halves (`v_mbcnt`, so the two host
+/// waves exchange). v1 = 4 t + 5. Under EXEC = the lanes past s0 (`v_cmpx`, a guard, no
+/// branch) v4 takes the first lane's v1 (`v_readfirstlane`); then, every lane in EXEC, three
+/// first-lane reads in a row (v1, the lane number, v1 ^ 48) go to v5, v6, v8. Each thread
+/// stores v4, v5, its lane number (`v_mbcnt` of EXEC on entry), v8.
+fn first_lane_reads(threads: u32) -> NativeProgram {
+    let mut w = Vec::new();
+    w.extend(vop3(0x365, 7, EXEC, k(0))); // v_mbcnt_lo_u32_b32 v7, exec_lo, 0
+    w.extend(vop3(0x366, 7, EXEC + 1, v(7))); // v_mbcnt_hi_u32_b32 v7, exec_hi, v7
+    w.extend([
+        vop2(0x1A, 1, k(2), 0),  // v_lshlrev_b32 v1, 2, v0
+        vop2(0x25, 1, k(5), 1),  // v_add_nc_u32 v1, 5, v1
+        vop2(0x1D, 8, k(48), 1), // v_xor_b32 v8, 48, v1
+        vop1(0x01, 4, k(0)),     // v_mov_b32 v4, 0
+        sop1(0x04, 24, EXEC),    // s_mov_b64 s[24:25], exec
+        vopc(0xD1, 0, 0),        // v_cmpx_lt_u32 exec, s0, v0: the lanes past s0
+        vop1(0x02, 6, v(1)),     // v_readfirstlane_b32 s6, v1
+        vop1(0x01, 4, 6),        // v_mov_b32 v4, s6
+        sop1(0x04, EXEC, 24),    // s_mov_b64 exec, s[24:25]
+        vop1(0x02, 7, v(1)),     // v_readfirstlane_b32 s7, v1
+        vop1(0x02, 17, v(7)),    // v_readfirstlane_b32 s17, v7
+        vop1(0x02, 18, v(8)),    // v_readfirstlane_b32 s18, v8
+        vop1(0x01, 5, 7),        // v_mov_b32 v5, s7
+        vop1(0x01, 6, 17),       // v_mov_b32 v6, s17
+        vop1(0x01, 8, 18),       // v_mov_b32 v8, s18
+    ]);
+    w.extend(stores([4, 5, 7, 8]));
+    native_of(&w, true, threads)
+}
+
+/// The console's dwords of [`first_lane_reads`] with root constant `s0`.
+fn first_lane_reads_want(threads: u32, s0: u32) -> Vec<u32> {
+    let first = (s0 + 1 < threads).then_some(s0 + 1);
+    (0..threads)
+        .flat_map(|t| {
+            let guarded = match first {
+                Some(f) if t > s0 => 4 * f + 5,
+                _ => 0,
+            };
+            [guarded, 5, t % 64, 5 ^ 48]
+        })
+        .collect()
+}
+
+/// `VICTORY_WAVE_FORM=1`: a first-lane read under a guard exchanges "this half has a lane"
+/// and its value in one exchange (two group barriers, not four), first-lane reads in a row
+/// share one exchange, and EXEC on entry of a full group is all 64 lanes with no exchange; on
+/// the card each gives the console's value, whether the first lane is in the lower half, at
+/// the boundary, in the upper half or nowhere.
+#[test]
+fn first_lane_reads_share_one_exchange_with_the_classified_forms() {
+    let native = first_lane_reads(64);
+    let (off, off_n) = formed(&native, false);
+    let (on, on_n) = formed(&native, true);
+    eprintln!("barriers {} -> {}", count(&off_n, "barrier"), count(&on_n, "barrier"));
+    // 1 guarded read (2 exchanges -> 1), 3 in a row (3 -> 1) and EXEC on entry read as a
+    // number, all 64 lanes of a full group (1 -> 0): 6 exchanges -> 2
+    assert_eq!(count(&off_n, "barrier") - count(&on_n, "barrier"), 2 * 4);
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for s0 in [0, 3, 30, 31, 32, 40, 62, 63, 100] {
+        let want = first_lane_reads_want(64, s0);
+        let Some(got_off) = run_paired(&off, [s0, 0, 0, 0], 256) else { return };
+        let Some(got_on) = run_paired(&on, [s0, 0, 0, 0], 256) else { return };
+        same_as_console(&got_off, &want);
+        same_as_console(&got_on, &want);
+    }
+    eprintln!("ran on the hardware device: first-lane reads, both forms");
+}
+
+/// The same in groups of two console waves (128 threads: each console wave has its own
+/// exchange area) and in a group that is not a whole number of console waves (96 threads:
+/// the second console wave has no upper half).
+#[test]
+fn first_lane_reads_in_groups_of_several_and_partial_console_waves() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for threads in [128u32, 96] {
+        let native = first_lane_reads(threads);
+        let (off, _) = formed(&native, false);
+        let (on, on_n) = formed(&native, true);
+        assert!(count(&on_n, "barrier") > 0, "the halves exchange");
+        for s0 in [0, 31, 40, 63, 70, 100, 127] {
+            // each console wave on its own: lanes t - 64 w, the first lane past s0 in it
+            let want: Vec<u32> = (0..threads)
+                .flat_map(|t| {
+                    let base = t / 64 * 64;
+                    let end = (base + 64).min(threads);
+                    let first = (base..end).find(|&u| u > s0);
+                    let guarded = match first {
+                        Some(f) if t > s0 => 4 * f + 5,
+                        _ => 0,
+                    };
+                    let lane0 = 4 * base + 5;
+                    [guarded, lane0, t % 64, lane0 ^ 48]
+                })
+                .collect();
+            let dwords = 4 * threads;
+            let Some(got_off) = run_paired(&off, [s0, 0, 0, 0], dwords) else { return };
+            let Some(got_on) = run_paired(&on, [s0, 0, 0, 0], dwords) else { return };
+            same_as_console(&got_off, &want);
+            same_as_console(&got_on, &want);
+        }
+    }
+    eprintln!("ran on the hardware device: several and partial console waves");
+}
+
+/// `native` lowered with `VICTORY_WAVE_FORM=1`, the elections and own first-lane reads of
+/// [`super::elect`] proved or not (`elect`), with its counts.
+fn elected(native: &NativeProgram, elect: bool) -> (HostShader, super::census::Census) {
+    let was = super::elect::TEST_OFF.replace(!elect);
+    let r = formed(native, true);
+    super::elect::TEST_OFF.set(was);
+    r
+}
+
+/// One console wave of 64 threads: v1 = the lane's number (`v_mbcnt` over all lanes); the lane
+/// whose number is EXEC's first lane (`s_ff1`) is elected (`v_cmpx`) and, alone, loads the
+/// UAV's dword at `address` and adds s1 (and, with `store`, writes a dword); EXEC is restored
+/// and every lane reads the elected lane's sum (`v_readfirstlane`). Each thread stores its
+/// lane number and that sum.
+fn election(address: &[u32], store: bool) -> NativeProgram {
+    let mut w = Vec::new();
+    w.extend(vop3(0x365, 1, 193, k(0))); // v_mbcnt_lo_u32_b32 v1, -1, 0
+    w.extend(vop3(0x366, 1, 193, v(1))); // v_mbcnt_hi_u32_b32 v1, -1, v1
+    w.extend([
+        sop1(0x04, 24, EXEC), // s_mov_b64 s[24:25], exec
+        sop1(0x14, 6, EXEC),  // s_ff1_i32_b64 s6, exec
+        vop1(0x01, 4, k(3)),  // v_mov_b32 v4, 3
+        vopc(0xD2, 6, 1),     // v_cmpx_eq_u32 exec, s6, v1: the elected lane
+    ]);
+    w.extend_from_slice(address); // v2: the address
+    w.extend([0xE030_1000, 0x8002_0000 | 3 << 8 | 2]); // buffer_load_dword v3, v2, s[8:11], 0 offen
+    w.push(vop2(0x25, 4, 1, 3)); // v_add_nc_u32 v4, s1, v3
+    if store {
+        w.extend(store_at(4, 2)); // buffer_store_dword v4, v2, s[8:11], 0 offen
+    }
+    w.extend([
+        sop1(0x04, EXEC, 24), // s_mov_b64 exec, s[24:25]
+        vop1(0x02, 16, v(4)), // v_readfirstlane_b32 s16, v4
+        vop1(0x01, 5, 16),    // v_mov_b32 v5, s16
+    ]);
+    w.extend(stores([1, 5, 1, 5]));
+    native_of(&w, true, 64)
+}
+
+/// A dword of `data` at the byte offset in `addr` of the raw UAV.
+const fn store_at(data: u32, addr: u32) -> [u32; 2] {
+    [0xE070_1000, 0x8002_0000 | data << 8 | addr]
+}
+
+/// `VICTORY_WAVE_FORM=1`: an election whose lane loads at an address every lane holds alike
+/// and adds a scalar, read back by the whole wave, is made by each host wave on its own (no
+/// exchange for the read); at an address that differs between lanes, or with a write in the
+/// elected code, the form of before stays. On the card every form gives the console's values.
+#[test]
+fn an_elected_lanes_load_is_made_by_each_host_wave_when_its_address_is_the_waves() {
+    let uniform = [vop1(0x01, 2, 2)]; // v_mov_b32 v2, s2
+    let per_lane = [vop2(0x1A, 2, k(2), 0)]; // v_lshlrev_b32 v2, 2, v0
+    let cases: [(&str, NativeProgram, bool); 3] = [
+        ("a wave-uniform address", election(&uniform, false), true),
+        ("a per-lane address", election(&per_lane, false), false),
+        ("a write in the elected code", election(&uniform, true), false),
+    ];
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for (what, native, taken) in cases {
+        let (off, _) = formed(&native, false);
+        let (without, without_n) = elected(&native, false);
+        let (with, with_n) = elected(&native, true);
+        let (b0, b1) = (count(&without_n, "barrier"), count(&with_n, "barrier"));
+        eprintln!("{what}: barriers {b0} -> {b1}");
+        if taken {
+            assert_eq!(b0 - b1, 2, "{what}: the read of the elected lane's sum needs no exchange");
+        } else {
+            assert_eq!(b0, b1, "{what}: the form of before");
+            assert_eq!(with.dxil, without.dxil, "{what}: the form of before");
+        }
+        // (dwords past the 256 the threads store: zero, whichever host wave loads first)
+        for (s1, s2) in [(7u32, 1024u32), (1000, 1028), (u32::MAX, 1040)] {
+            // the console: lane 0 is elected; it reads a zero dword
+            let want: Vec<u32> = (0..64).flat_map(|t| [t, s1, t, s1]).collect();
+            for (form, shader) in [("off", &off), ("on", &with)] {
+                let Some(got) = run_paired(shader, [0, s1, s2, 0], 272) else { return };
+                let got = &got[..256];
+                if what.contains("write") {
+                    // (the dword written by the elected lane lands where the threads store)
+                    let lanes: Vec<u32> = (0..64).map(|t| got[4 * t]).collect();
+                    assert_eq!(lanes, (0..64).collect::<Vec<u32>>(), "{what}, {form}: lane numbers");
+                    continue;
+                }
+                assert!(!form.is_empty());
+                same_as_console(got, &want);
+            }
+        }
+    }
+    eprintln!("ran on the hardware device: elections");
+}
+
+/// `VICTORY_WAVE_FORM=1`: a first-lane read under a guard (the lanes past s0) of a value the
+/// guard's lanes hold alike (s1 + 5), read again only under that guard, takes the host wave's
+/// own first lane in the guard: no exchange, and the console's values whether the guard's
+/// lanes are in one half, both, or none.
+#[test]
+fn a_first_lane_read_of_what_a_guards_lanes_hold_alike_needs_no_exchange() {
+    let mut w = Vec::new();
+    w.extend(vop3(0x365, 7, EXEC, k(0))); // v_mbcnt_lo_u32_b32 v7, exec_lo, 0
+    w.extend(vop3(0x366, 7, EXEC + 1, v(7))); // v_mbcnt_hi_u32_b32 v7, exec_hi, v7
+    w.extend([
+        vop1(0x01, 4, k(0)),    // v_mov_b32 v4, 0
+        sop1(0x04, 24, EXEC),   // s_mov_b64 s[24:25], exec
+        vopc(0xD1, 0, 0),       // v_cmpx_lt_u32 exec, s0, v0: the lanes past s0
+        vop1(0x01, 3, 1),       // v_mov_b32 v3, s1
+        vop2(0x25, 3, k(5), 3), // v_add_nc_u32 v3, 5, v3
+        vop1(0x02, 16, v(3)),   // v_readfirstlane_b32 s16, v3
+        vop2(0x25, 4, 16, 0),   // v_add_nc_u32 v4, s16, v0
+        sop1(0x04, EXEC, 24),   // s_mov_b64 exec, s[24:25]
+    ]);
+    w.extend(stores([4, 7, 4, 7]));
+    let native = native_of(&w, true, 64);
+    let (off, _) = formed(&native, false);
+    let (_, without_n) = elected(&native, false);
+    let (with, with_n) = elected(&native, true);
+    assert_eq!(count(&without_n, "barrier") - count(&with_n, "barrier"), 2);
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for s0 in [0u32, 20, 31, 40, 63, 100] {
+        let s1 = 0x1234_5678;
+        let want: Vec<u32> = (0..64)
+            .flat_map(|t| {
+                let v4 = if t > s0 { s1 + 5 + t } else { 0 };
+                [v4, t, v4, t]
+            })
+            .collect();
+        for shader in [&off, &with] {
+            let Some(got) = run_paired(shader, [s0, s1, 0, 0], 256) else { return };
+            same_as_console(&got, &want);
+        }
+    }
+    eprintln!("ran on the hardware device: first-lane reads under a guard");
+}
+
+/// [`program`] with a condition every lane has alike: `if (5 < s0) { ...wave OR... }`.
+fn program_uniform(skip: u32) -> NativeProgram {
+    let mut words = vec![
+        0x7E0A_0281,         // v_mov_b32 v5, 1
+        0x2C0C_0081,         // v_lshrrev_b32 v6, 1, v0
+        0x340E_0B06,         // v_lshlrev_b32 v7, v6, v5
+        vop1(0x01, 8, k(5)), // v_mov_b32 v8, 5
+        vopc(0xC4, 0, 8),    // v_cmp_gt_u32 vcc, s0, v8
+        0xBE8C_246A,         // s_and_saveexec_b64 s[12:13], vcc
+        skip | 23,           // the branch to the restore of EXEC
+    ];
+    words.extend_from_slice(&super::wave::WAVE_OR_V7_TO_S7);
+    words.extend_from_slice(&[
+        0x7E00_0207, // v_mov_b32 v0, s7
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16, // buffer_store_dword v0, off, s[8:11], 0
+        0xBEFE_040C,          // s_mov_b64 exec, s[12:13]
+    ]);
+    native(&words)
+}
+
+/// `VICTORY_WAVE_FORM=1`: a branch taken wave-wide on a condition every lane has alike (a
+/// compare of a root constant with a constant) is decided by each host wave from its own lane,
+/// with no exchange; on the card the wave OR inside is the console's either way.
+#[test]
+fn a_wave_wide_branch_on_a_condition_every_lane_has_alike_needs_no_exchange() {
+    let native = program_uniform(0xBF88_0000); // s_cbranch_execz
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let branch = (0..p.blocks.len())
+        .find(|&b| p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz"))
+        .expect("the branch");
+    let wide = HashSet::from([branch]);
+    let build = |form: bool, elect: bool| {
+        let was = super::wave_form::TEST_FORM.replace(Some(form));
+        let off = super::elect::TEST_OFF.replace(!elect);
+        let shader = lowered(&native, &p, &wide).expect("lower");
+        super::elect::TEST_OFF.set(off);
+        super::wave_form::TEST_FORM.set(was);
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        let n = super::census::take(&shader.dxil).expect("counted");
+        (shader, n)
+    };
+    let (old, _) = build(false, false);
+    let (_, without) = build(true, false);
+    let (new, with) = build(true, true);
+    eprintln!("barriers {} -> {}", count(&without, "barrier"), count(&with, "barrier"));
+    assert_eq!(count(&without, "barrier") - count(&with, "barrier"), 2);
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for (s0, want) in [(6u32, u32::MAX), (100, u32::MAX), (5, 0), (0, 0)] {
+        for shader in [&old, &new] {
+            let Some(got) = run_paired(shader, [s0, 0, 0, 0], 4) else { return };
+            assert_eq!(got[0], want, "s0 = {s0}");
+        }
+    }
+    eprintln!("ran on the hardware device: a wave-wide branch on a uniform condition");
+}
+
+/// `VICTORY_SHADER_PROVEN`: one console wave of 64 lanes on a host of 32-lane waves, in the
+/// paired form and in the form of two host waves. Lanes above `s0` run a guarded stretch: `v4`
+/// is read after it by every lane (its old value is needed), `v5` too, `v6` only by a store
+/// under the same guard (no old value). Lanes below `s1` take a branch: `v7` is read only in
+/// it (no old value), `v8` after the join (needed). With the switch the program writes what it
+/// writes without it, which is what the console writes, and it has fewer selects but not none.
+#[test]
+fn proven_writes_keep_the_values_other_lanes_read() {
+    let mut w = vec![
+        vop2(0x1B, 2, k(63), 0), // v_and_b32 v2, 63, v0: the lane
+        vop2(0x25, 5, k(33), 0), // v_add_nc_u32 v5, 33, v0
+        vop2(0x25, 8, k(17), 0), // v_add_nc_u32 v8, 17, v0
+        vop2(0x1A, 15, k(4), 0), // v_lshlrev_b32 v15, 4, v0
+        sop1(0x04, 22, EXEC),    // s_mov_b64 s[22:23], exec
+        vopc(0xD1, 0, 2),        // v_cmpx_lt_u32 exec, s0, v2: lanes above s0
+        vop2(0x25, 4, v(2), 2),  // v_add_nc_u32 v4, v2, v2
+        vop2(0x25, 5, v(4), 4),  // v_add_nc_u32 v5, v4, v4
+        vop2(0x25, 6, v(5), 2),  // v_add_nc_u32 v6, v5, v2
+    ];
+    w.extend(store(6, 15, 4));
+    w.extend([
+        sop1(0x04, EXEC, 22),    // s_mov_b64 exec, s[22:23]
+        vopc(0xC4, 1, 2),        // v_cmp_gt_u32 vcc, s1, v2: lanes below s1
+        sop1(0x24, 24, VCC),     // s_and_saveexec_b64 s[24:25], vcc
+        sopp(0x08, 2),           // s_cbranch_execz past the arm
+        vop2(0x25, 7, v(2), 2),  // v_add_nc_u32 v7, v2, v2
+        vop2(0x25, 8, v(7), 2),  // v_add_nc_u32 v8, v7, v2
+        sop1(0x04, EXEC, 24),    // s_mov_b64 exec, s[24:25]
+    ]);
+    w.extend(store(5, 15, 0));
+    w.extend(store(8, 15, 8));
+    w.extend(store(4, 15, 12));
+    let native = native_with(&w, true, 64, 0);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let verdicts = super::proven::analyse(&p, &st).counts;
+    // Quiet: v2, v15, the first v5 and v8 (no lane misses them), v6, v7. Needed: v4 and the
+    // guarded v5 (read where the guard does not hold), the arm's v8 (a join).
+    assert!(verdicts[0] >= 2 && verdicts[1] >= 1 && verdicts[4] >= 2, "{verdicts:?}");
+    let want = |s0: u32, s1: u32| -> Vec<u32> {
+        (0..64u32)
+            .flat_map(|lane| {
+                let (a, b) = (s0 < lane, s1 > lane);
+                [if a { 4 * lane } else { lane + 33 }, if a { 5 * lane } else { 0 }, if b { 3 * lane } else { lane + 17 }, if a { 2 * lane } else { 0 }]
+            })
+            .collect()
+    };
+    let build = |on: bool, pairs: bool| {
+        let was = super::proven::TEST_ON.replace(Some(on));
+        let shader = if pairs { paired(&native) } else { lowered_on(&native, &p, &HashSet::new(), 32).expect("lower") };
+        super::proven::TEST_ON.set(was);
+        let selects = super::census::take(&shader.dxil).map_or(0, |c| count(&c, "guard_select"));
+        (shader, selects)
+    };
+    for pairs in [true, false] {
+        let ((off, off_selects), (on, on_selects)) = (build(false, pairs), build(true, pairs));
+        assert!(on_selects < off_selects && on_selects > 0, "pairs {pairs}: {off_selects} -> {on_selects} guard selects");
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        for (s0, s1) in [(0, 64), (63, 0), (10, 50), (31, 32), (40, 20), (32, 33)] {
+            for (name, shader) in [("off", &off), ("on", &on)] {
+                let Some(got) = run_paired(shader, [s0, s1, 0, 0], 256) else {
+                    eprintln!("pairs {pairs}: no hardware device takes the program; {off_selects} -> {on_selects} guard selects, not run");
+                    return;
+                };
+                if let Some(n) = (0..256).find(|&n| got[n] != want(s0, s1)[n]) {
+                    panic!("pairs {pairs}, switch {name}, s0 {s0}, s1 {s1}: lane {}, dword {}: {:#x}, the console's {:#x}", n / 4, n % 4, got[n], want(s0, s1)[n]);
+                }
+            }
+        }
+        eprintln!("pairs {pairs}: {off_selects} -> {on_selects} guard selects; the console's values with and without the switch");
+    }
 }

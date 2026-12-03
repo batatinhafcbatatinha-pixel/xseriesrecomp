@@ -1,6 +1,6 @@
 //! Classes of title memory learnt from what is done to it, so that memory
-//! nobody writes costs nothing a frame (`VICTORY_ADAPTIVE=1`, or `=2`; off unless
-//! one of those, read once). Off, nothing here is asked and nothing changes.
+//! nobody writes costs nothing a frame (`VICTORY_ADAPTIVE=1`; off unless
+//! that, read once). Off, nothing here is asked and nothing changes.
 //!
 //! The write watch (`crate::watch`) asks the kernel, before the copies of a
 //! submission are brought up to date, which pages of their ranges were
@@ -57,6 +57,23 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
+/// Whether the per-part clocks run (`VICTORY_ADAPTIVE_TIMING=1`, or a
+/// diagnostics build; read once): the counters cost an atomic each, the
+/// clocks a read of the timer, so they are off in a plain release run.
+pub(crate) fn timing() -> bool {
+    #[cfg(test)]
+    if ON_IN_TEST.get() {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cfg!(feature = "diagnostics") || std::env::var_os("VICTORY_ADAPTIVE_TIMING").is_some_and(|v| v == "1"))
+}
+
+/// A clock reading for [`timed`], when the clocks run.
+pub(crate) fn clock() -> Option<std::time::Instant> {
+    timing().then(std::time::Instant::now)
+}
+
 /// The unit classed: the console's page, the guards' block.
 pub(crate) const BLOCK: usize = 64 << 10;
 
@@ -68,8 +85,7 @@ pub(crate) const MOST_FLAPS: u32 = 6;
 /// not a flap.
 pub(crate) const LONG: u64 = 256;
 
-/// `VICTORY_ADAPTIVE=1` or `=2` (off unless exactly one of those, read once; `2`
-/// also opens runs of view blocks ahead, [`view_predicted`]).
+/// `VICTORY_ADAPTIVE=1` (off unless exactly that, read once).
 ///
 /// What it does: write-watched blocks the title has not written for some
 /// frames are made read-only and left out of every asking of the write
@@ -94,17 +110,17 @@ pub(crate) fn on() -> bool {
     level() >= 1
 }
 
-/// `VICTORY_ADAPTIVE`'s level: 0 off, 1 (`=1`) all of the above, 2 (`=2`)
-/// with view blocks opened ahead too ([`view_predicted`]). Read once.
+/// `VICTORY_ADAPTIVE`'s level: 0 off, 1 (`=1`) on. Read once. (Levels 2, 3
+/// and 4, which opened view blocks ahead, widened proofs and kept view blocks
+/// open, measured no gain or a regression and were removed.)
 pub(crate) fn level() -> u8 {
     #[cfg(test)]
     if ON_IN_TEST.get() {
-        return if AHEAD_IN_TEST.get() { 2 } else { 1 };
+        return 1;
     }
     static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *LEVEL.get_or_init(|| match std::env::var("VICTORY_ADAPTIVE").as_deref() {
         Ok("1") => 1,
-        Ok("2") => 2,
         _ => 0,
     })
 }
@@ -112,7 +128,6 @@ pub(crate) fn level() -> u8 {
 #[cfg(test)]
 thread_local! {
     static ON_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static AHEAD_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FRAME_IN_TEST: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
@@ -120,14 +135,6 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn on_in_test() {
     ON_IN_TEST.set(true);
-}
-
-/// Level 2 for this thread's calls, at frame `frame` (other modules' tests).
-#[cfg(test)]
-pub(crate) fn ahead_in_test(frame: u64) {
-    ON_IN_TEST.set(true);
-    AHEAD_IN_TEST.set(true);
-    FRAME_IN_TEST.set(Some(frame));
 }
 
 /// Copy decisions answered by the stamp so far (other modules' tests).
@@ -418,14 +425,13 @@ enum C {
     /// View blocks: write faults seen, guards left for the end of the
     /// submission, and at its end the runs and blocks guarded.
     ViewFaults,
-    /// View blocks opened with a neighbour's fault (`VICTORY_ADAPTIVE=2`).
-    OpenedAhead,
     Deferred,
     RearmRuns,
     Rearmed,
 }
 
 const COUNTERS: usize = C::Rearmed as usize + 1;
+
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 fn add(c: C, n: u64) {
@@ -529,19 +535,22 @@ pub(crate) fn fault(at: usize) -> bool {
     if cell.load(Ordering::Acquire) & MINE == 0 {
         return false;
     }
-    let began = std::time::Instant::now();
+    let began = clock();
+    let waiting = std::cell::OnceCell::new();
     loop {
         if take_armed(p, block) {
             open_block(p, block, Who::Fault);
             add(C::Faults, 1);
-            add(C::FaultNs, began.elapsed().as_nanos() as u64);
+            if let Some(began) = began {
+                add(C::FaultNs, began.elapsed().as_nanos() as u64);
+            }
             // (As the held pieces' faults are: the census's "cpu faults".)
             crate::access::census::fault(at, true);
             return true;
         }
         // Being made read-only (the bit comes after the protection) or
         // opened by another thread: the write is made again after.
-        if cell.load(Ordering::Acquire) & MINE == 0 || began.elapsed() > std::time::Duration::from_millis(2) {
+        if cell.load(Ordering::Acquire) & MINE == 0 || waiting.get_or_init(std::time::Instant::now).elapsed() > std::time::Duration::from_millis(2) {
             return true;
         }
         std::hint::spin_loop();
@@ -552,8 +561,8 @@ pub(crate) fn fault(at: usize) -> bool {
 /// a release never meets a block half made read-only.
 static ARMING: Mutex<()> = Mutex::new(());
 
-fn arming() -> std::sync::MutexGuard<'static, ()> {
-    ARMING.lock().unwrap_or_else(|e| e.into_inner())
+fn arming() -> Timed<'static, ()> {
+    lock(Lock::Arming, &ARMING)
 }
 
 /// Gives the read-only blocks of `[at, at + len)` their write access back
@@ -588,8 +597,8 @@ pub(crate) fn release(at: usize, len: usize, who: Who) -> usize {
         return 0;
     }
     let _held = arming();
-    let began = std::time::Instant::now();
-    let mut opened = 0;
+    let began = clock();
+    let mut taken = Vec::new();
     for w in first / 64..last.div_ceil(64) {
         let mut bits = armed_word(w, first, last);
         while bits != 0 {
@@ -598,15 +607,49 @@ pub(crate) fn release(at: usize, len: usize, who: Who) -> usize {
             if let Some(p) = piece(block)
                 && take_armed(p, block)
             {
-                open_block(p, block, who);
-                opened += 1;
+                taken.push(block);
             }
         }
     }
-    add(C::OpenCalls, opened as u64);
-    add(C::Opened, opened as u64);
-    add(C::OpenNs, began.elapsed().as_nanos() as u64);
-    opened
+    let calls = open_blocks(&taken, who);
+    add(C::OpenCalls, calls as u64);
+    add(C::Opened, taken.len() as u64);
+    if let Some(began) = began {
+        add(C::OpenNs, began.elapsed().as_nanos() as u64);
+    }
+    taken.len()
+}
+
+/// Gives the blocks `taken` (ascending, their armed bits taken by the caller)
+/// their write access back, a run of neighbours with one protection in one
+/// `VirtualProtect`. Returns the calls made.
+fn open_blocks(taken: &[usize], who: Who) -> usize {
+    let mut calls = 0;
+    let mut at = 0;
+    while at < taken.len() {
+        let prot_of = |block: usize| piece(block).map_or(0, |p| open_protection(p.state[block % PIECE].load(Ordering::Acquire)));
+        let prot = prot_of(taken[at]);
+        let mut end = at + 1;
+        while end < taken.len() && taken[end] == taken[end - 1] + 1 && prot_of(taken[end]) == prot {
+            end += 1;
+        }
+        let mut old = 0;
+        // SAFETY: blocks we made read-only; only their protection changes.
+        unsafe {
+            crate::watch::vprotect((taken[at] * BLOCK) as *const _, (end - at) * BLOCK, prot, &mut old, crate::watch::Why::AdaptOpen)
+        };
+        calls += 1;
+        let frame = now();
+        for &block in &taken[at..end] {
+            if let Some(p) = piece(block) {
+                update(p, block, |s| opened_state(s, who, frame) & !MINE);
+            }
+            ARMED_NOW.fetch_sub(1, Ordering::Relaxed);
+            touched(block);
+        }
+        at = end;
+    }
+    calls
 }
 
 /// The memory `[at, at + len)` is given back, changes or is given anew
@@ -668,7 +711,7 @@ pub(crate) fn forget(at: usize, len: usize) {
     }
     add(C::Forgotten, n);
     drop(_held);
-    let mut deferred = DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut deferred = lock(Lock::Deferred, &DEFERRED);
     deferred.retain(|&b| b < first || b >= last);
 }
 
@@ -684,7 +727,7 @@ pub(crate) fn forget(at: usize, len: usize) {
 /// once at its end, a run of neighbours per call
 /// (`crate::watch::rearm_deferred`), left not clean so that the next asking
 /// tells it written once more.
-pub(crate) fn view_faulted(block: usize, began: std::time::Instant) {
+pub(crate) fn view_faulted(block: usize, began: Option<std::time::Instant>) {
     if !on() {
         return;
     }
@@ -699,8 +742,10 @@ pub(crate) fn view_faulted(block: usize, began: std::time::Instant) {
 /// `s` written (faulted or told written while open) at `frame`.
 fn view_write(s: u32, frame: u64) -> u32 {
     let writes = field(s, WRITES_MASK, WRITES_SHIFT);
-    let s = match since(s, frame) {
-        _ if Class::of(s) == Class::Unseen => with(with(s, FLAPS_MASK, FLAPS_SHIFT, 0), WRITES_MASK, WRITES_SHIFT, 1),
+    let gap = since(s, frame);
+    let unseen = Class::of(s) == Class::Unseen;
+    let s = match gap {
+        _ if unseen => with(with(s, FLAPS_MASK, FLAPS_SHIFT, 0), WRITES_MASK, WRITES_SHIFT, 1),
         0 => with(s, WRITES_MASK, WRITES_SHIFT, (writes + 1).min(15)),
         1 => with(with(s, FLAPS_MASK, FLAPS_SHIFT, writes), WRITES_MASK, WRITES_SHIFT, 1),
         _ => with(with(s, FLAPS_MASK, FLAPS_SHIFT, 0), WRITES_MASK, WRITES_SHIFT, 1),
@@ -723,36 +768,6 @@ pub(crate) fn view_hot(block: usize) -> bool {
     }
 }
 
-/// `VICTORY_ADAPTIVE=2`: whether view block `block` had a write fault in
-/// each of the two frames before this one and none yet in this one: a
-/// neighbour's fault opens it too, in the same call
-/// (`crate::watch`'s handler, at most [`AHEAD`] blocks each side), as the
-/// title writes such runs of blocks one after another. An opened block is
-/// told written at the next asking, as a faulted one.
-pub(crate) fn view_predicted(block: usize) -> bool {
-    if level() < 2 {
-        return false;
-    }
-    let Some(p) = piece(block) else { return false };
-    let s = p.state[block % PIECE].load(Ordering::Acquire);
-    Class::of(s) == Class::Hot && since(s, now()) == 1 && field(s, FLAPS_MASK, FLAPS_SHIFT) >= 1
-}
-
-/// Blocks each side of a faulting view block opened with it at most.
-pub(crate) const AHEAD: usize = 8;
-
-/// `blocks` view blocks were opened with a neighbour's fault
-/// ([`view_predicted`]): noted as written now.
-pub(crate) fn view_opened_ahead(blocks: impl Iterator<Item = usize>) {
-    let frame = now();
-    for block in blocks {
-        add(C::OpenedAhead, 1);
-        if let Some(p) = made(block) {
-            update(p, block, |s| view_write(s, frame));
-        }
-    }
-}
-
 /// View blocks to guard at the end of the submission.
 static DEFERRED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
@@ -764,12 +779,12 @@ pub(crate) fn defer(block: usize) {
         let frame = now();
         update(p, block, |s| view_write(s, frame));
     }
-    DEFERRED.lock().unwrap_or_else(|e| e.into_inner()).push(block);
+    lock(Lock::Deferred, &DEFERRED).push(block);
 }
 
 /// The blocks [`defer`]red so far, taken.
 pub(crate) fn take_deferred() -> Vec<usize> {
-    std::mem::take(&mut *DEFERRED.lock().unwrap_or_else(|e| e.into_inner()))
+    std::mem::take(&mut *lock(Lock::Deferred, &DEFERRED))
 }
 
 /// The end-of-submission pass guarded `blocks` blocks in `runs` calls.
@@ -817,7 +832,7 @@ pub(crate) type Raw = fn(usize, usize) -> Option<Vec<(usize, u16)>>;
 /// was written to them between the asking and the guard is in the answer.
 /// The caller holds the range (`crate::watch`'s `Asking`).
 pub(crate) fn ask(first: usize, last: usize, raw: Raw) -> Option<Vec<(usize, u16)>> {
-    let began = std::time::Instant::now();
+    let began = clock();
     let answer = ask_timed(first, last, raw);
     timed(Part::KernelAsk, began);
     answer
@@ -826,10 +841,27 @@ pub(crate) fn ask(first: usize, last: usize, raw: Raw) -> Option<Vec<(usize, u16
 fn ask_timed(first: usize, last: usize, raw: Raw) -> Option<Vec<(usize, u16)>> {
     let runs = if any_armed(first, last) { hot_runs(first, last) } else { vec![(first, last)] };
     let mut pages = Vec::new();
-    let mut asked = 0;
-    for &(a, b) in &runs {
-        pages.extend(raw(a, b)?);
-        asked += b - a;
+    let asked: usize = runs.iter().map(|&(a, b)| b - a).sum();
+    // The calls: the hot runs, or with `VICTORY_ASK_MERGE` those apart by a
+    // few read-only blocks together.
+    let calls = merge_runs(&runs, merge_gap());
+    if calls.len() >= PARALLEL_MIN && parallel() && PARALLEL_OK.get() {
+        pages = asked_together(calls, raw)?;
+    } else {
+        for (a, b) in calls {
+            match raw(a, b) {
+                Some(found) => pages.extend(found),
+                None => {
+                    // The calls before this one reset what they found: kept
+                    // for the caller ([`take_orphans`]), or those writes were
+                    // lost to every later asking.
+                    if !pages.is_empty() {
+                        ORPHANS.with(|o| o.borrow_mut().append(&mut pages));
+                    }
+                    return None;
+                }
+            }
+        }
     }
     add(C::Asked, (asked * BLOCK) as u64);
     let skipped = last - first - asked;
@@ -854,6 +886,119 @@ fn ask_timed(first: usize, last: usize, raw: Raw) -> Option<Vec<(usize, u16)>> {
         }
     }
     Some(merged)
+}
+
+thread_local! {
+    /// Pages found written (and so reset by the kernel) by the calls of an
+    /// asking a later call of which failed ([`ask`] answers `None`).
+    static ORPHANS: std::cell::RefCell<Vec<(usize, u16)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The pages [`ask`] found written on this thread before it answered `None`
+/// (an asking over hot runs of which a later one failed: a range across two
+/// reservations). The kernel has cleared their bits: the caller notes them
+/// written, or no asking would ever name those writes.
+pub(crate) fn take_orphans() -> Vec<(usize, u16)> {
+    ORPHANS.with(|o| std::mem::take(&mut *o.borrow_mut()))
+}
+
+/// The most read-only blocks between two hot runs that one asking of the
+/// kernel goes across (`VICTORY_ASK_MERGE=<blocks>`; 0, no merging, unless
+/// set; read once).
+///
+/// A call that resets written pages costs 30-70 microseconds
+/// ([`crate::watch`]'s `AHEAD_GAP`), and the submitting thread made some 340
+/// of them a frame (21 ms, "kernel askings" of the adaptive line), one for
+/// each hot run, the read-only blocks among the hot ones splitting a range
+/// the kernel would answer whole. With the switch the runs a gap of at most
+/// that many blocks apart are asked in one call that crosses the gap.
+///
+/// Why nothing is missed: the call covers more, never less, than the hot
+/// runs, and what it finds in a read-only block (nothing, but for a write
+/// nobody told of) goes in the journal as written like any other page: a
+/// copy is made of it, never kept from it. The blocks' classes are brought
+/// up to date from the hot runs as before ([`settle`]). The range of the
+/// call lies inside the range the caller asked, which is one write-watched
+/// reservation as it was without adaptive classes. What can cost: the
+/// kernel walks the gap's pages too, if its time is by the pages and not by
+/// the call.
+fn merge_gap() -> usize {
+    #[cfg(test)]
+    if MERGE_IN_TEST.get() != 0 {
+        return MERGE_IN_TEST.get();
+    }
+    static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| std::env::var("VICTORY_ASK_MERGE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+#[cfg(test)]
+thread_local! {
+    static MERGE_IN_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `runs` (in order, apart) with those at most `gap` blocks apart joined.
+fn merge_runs(runs: &[(usize, usize)], gap: usize) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(runs.len());
+    for &(a, b) in runs {
+        match out.last_mut() {
+            Some(last) if gap > 0 && a - last.1 <= gap => last.1 = b,
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+/// Calls of one asking at which they are spread over the kept threads.
+const PARALLEL_MIN: usize = 4;
+
+thread_local! {
+    /// Set by a flush's asking ahead on the submitting thread
+    /// ([`parallel_scope`]): the only place the calls of an asking are
+    /// spread (a helper thread asking for an update must not wait for helpers).
+    static PARALLEL_OK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the calls of a flush's asking go to the kept threads
+/// (`VICTORY_ASK_PARALLEL=1`; off unless exactly `1`, read once).
+///
+/// Some 516 calls a frame that reset written pages on ranges of a MiB or
+/// less took 8 to 15 ms of the submitting thread (15-28 microseconds each,
+/// run 799): a clean range costs 6.6 ns a page, so the price is the call
+/// (page-table and TLB work), not the size. With the switch the calls of one
+/// asking over a range, which are apart and ask about blocks of their own,
+/// are made by the kept threads and the submitting one together, and the
+/// answers joined in order, before anything is noted: what is noted, in what
+/// order, and what is asked are what they were. Whether the kernel lets
+/// calls reset in parallel faster than one after another is not known;
+/// it is the measurement to make.
+fn parallel() -> bool {
+    crate::asked_for!("VICTORY_ASK_PARALLEL")
+}
+
+/// Runs `f` with [`parallel`] askings allowed on this thread.
+pub(crate) fn parallel_scope<T>(f: impl FnOnce() -> T) -> T {
+    let before = PARALLEL_OK.replace(parallel());
+    let out = f();
+    PARALLEL_OK.set(before);
+    out
+}
+
+/// `raw` of each of `calls`, on the kept threads and this one; the answers
+/// in the order of the calls. `None` if one is.
+fn asked_together(calls: Vec<(usize, usize)>, raw: Raw) -> Option<Vec<(usize, u16)>> {
+    let answers: std::sync::Arc<Vec<Mutex<Option<Option<Vec<(usize, u16)>>>>>> =
+        std::sync::Arc::new((0..calls.len()).map(|_| Mutex::new(None)).collect());
+    let told = answers.clone();
+    let n = calls.len();
+    crate::shadow::wide_each(n, move |i| {
+        let (a, b) = calls[i];
+        *told[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(raw(a, b));
+    });
+    let mut pages = Vec::new();
+    for answer in answers.iter() {
+        pages.extend(answer.lock().unwrap_or_else(|e| e.into_inner()).take().flatten()?);
+    }
+    Some(pages)
 }
 
 /// The runs of `[first, last)` between `hot` runs.
@@ -974,7 +1119,7 @@ fn arm(first: usize, last: usize, raw: Raw) -> Vec<(usize, u16)> {
                 update(p, b, |s| (s & !(NOCACHE | WRITE_COMBINE)) | MINE | mods);
             }
         }
-        let began = std::time::Instant::now();
+        let began = clock();
         let mut old = 0;
         // SAFETY: committed private memory of the title's; only its
         // protection changes, and the handler takes the write faults.
@@ -988,7 +1133,9 @@ fn arm(first: usize, last: usize, raw: Raw) -> Vec<(usize, u16)> {
             )
         } != 0;
         add(C::ArmCalls, 1);
-        add(C::ArmNs, began.elapsed().as_nanos() as u64);
+        if let Some(began) = began {
+            add(C::ArmNs, began.elapsed().as_nanos() as u64);
+        }
         if !done {
             for b in block..end {
                 if let Some(p) = piece(b) {
@@ -1021,6 +1168,90 @@ fn arm(first: usize, last: usize, raw: Raw) -> Vec<(usize, u16)> {
         block = end;
     }
     late
+}
+
+/// The locks of the refresh and fault path counted (`VICTORY_ADAPTIVE_TIMING`).
+#[derive(Clone, Copy)]
+pub(crate) enum Lock {
+    Arming,
+    Deferred,
+    /// The guards' lock (`crate::watch`): waits only.
+    Guards,
+}
+
+const LOCKS: usize = Lock::Guards as usize + 1;
+const LOCK_NAMES: [&str; LOCKS] = ["arming", "deferred", "guards"];
+/// Per lock: times taken, times waited for, ns waited, ns held.
+static LOCK_STAT: [[AtomicU64; 4]; LOCKS] = [const { [const { AtomicU64::new(0) }; 4] }; LOCKS];
+
+/// A lock taken by [`lock`], its hold time counted when it is let go.
+pub(crate) struct Timed<'a, T> {
+    guard: std::sync::MutexGuard<'a, T>,
+    which: Lock,
+    began: Option<std::time::Instant>,
+}
+
+impl<T> std::ops::Deref for Timed<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.guard
+    }
+}
+
+impl<T> std::ops::DerefMut for Timed<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.guard
+    }
+}
+
+impl<T> Drop for Timed<'_, T> {
+    fn drop(&mut self) {
+        if let Some(began) = self.began {
+            LOCK_STAT[self.which as usize][3].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+    }
+}
+
+/// `m` locked; with the clocks on, the waits for it and the time it is held
+/// are counted. No lock of ours is held across a clock read but this one.
+pub(crate) fn lock<T>(which: Lock, m: &'static Mutex<T>) -> Timed<'static, T> {
+    if !timing() {
+        return Timed { guard: m.lock().unwrap_or_else(|e| e.into_inner()), which, began: None };
+    }
+    let stat = &LOCK_STAT[which as usize];
+    stat[0].fetch_add(1, Ordering::Relaxed);
+    let guard = match m.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let began = std::time::Instant::now();
+            let g = m.lock().unwrap_or_else(|e| e.into_inner());
+            waited(which, Some(began));
+            g
+        }
+    };
+    Timed { guard, which, began: Some(std::time::Instant::now()) }
+}
+
+/// A wait for `which` that began at `began` is over.
+pub(crate) fn waited(which: Lock, began: Option<std::time::Instant>) {
+    if let Some(began) = began {
+        let stat = &LOCK_STAT[which as usize];
+        stat[1].fetch_add(1, Ordering::Relaxed);
+        stat[2].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
+/// The locks' counters since the last line, per frame.
+fn locks(frames: f64) -> String {
+    let parts: Vec<String> = (0..LOCKS)
+        .map(|k| {
+            let t = |i: usize| LOCK_STAT[k][i].swap(0, Ordering::Relaxed) as f64 / frames;
+            let (taken, waits, wait_ns, held_ns) = (t(0), t(1), t(2), t(3));
+            format!("{} taken {:.0}, waited {:.1} times {:.3} ms, held {:.3} ms", LOCK_NAMES[k], taken, waits, wait_ns / 1e6, held_ns / 1e6)
+        })
+        .collect();
+    format!("adaptive locks per frame: {}", parts.join("; "))
 }
 
 /// The parts of the refresh path timed for the line ([`timed`]).
@@ -1075,8 +1306,10 @@ pub(crate) fn add_time(part: Part, ns: u64, n: u64) {
 }
 
 /// One call of `part`, begun at `began`.
-pub(crate) fn timed(part: Part, began: std::time::Instant) {
-    add_time(part, began.elapsed().as_nanos() as u64, 1);
+pub(crate) fn timed(part: Part, began: Option<std::time::Instant>) {
+    if let Some(began) = began {
+        add_time(part, began.elapsed().as_nanos() as u64, 1);
+    }
 }
 
 /// Why a copy's stamp did not answer for a range it then walked.
@@ -1109,7 +1342,8 @@ static WALKED: Mutex<Option<std::collections::HashMap<u64, Walked>>> = Mutex::ne
 /// Copy `id` (`[start, start + len)`) walked `bytes` after its stamp missed
 /// for `why`, in `ns` (0: not timed).
 pub(crate) fn walked(id: u64, start: u64, len: u64, bytes: usize, ns: u64, why: Miss) {
-    if !on() {
+    // A global lock and a map per walk: only when the clocks run.
+    if !on() || !timing() {
         return;
     }
     let mut map = WALKED.lock().unwrap_or_else(|e| e.into_inner());
@@ -1193,7 +1427,25 @@ pub(crate) fn presented() {
     drop(last);
     let frames = (frame - before).max(1) as f64;
     tracing::info!("{}", line(frames));
+    {
+        // Every protection change of the process, ours and the guards'.
+        static SEEN: Mutex<(u64, u64)> = Mutex::new((0, 0));
+        let (calls, ns) = (crate::watch::PROTECTS[0].load(Ordering::Relaxed), crate::watch::PROTECTS[1].load(Ordering::Relaxed));
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        // Another line takes (zeroes) these counters now and then: a count
+        // below the last one is what came since the zeroing.
+        let since = |now: u64, before: u64| if now >= before { now - before } else { now };
+        tracing::info!(
+            "adaptive VirtualProtect per frame: {:.1} calls, {:.2} ms",
+            since(calls, seen.0) as f64 / frames,
+            since(ns, seen.1) as f64 / 1e6 / frames
+        );
+        *seen = (calls, ns);
+    }
     tracing::info!("{}", times(frames));
+    if timing() {
+        tracing::info!("{}", locks(frames));
+    }
     tracing::info!("{}", top_walked(frames));
 }
 
@@ -1216,7 +1468,7 @@ fn line(frames: f64) -> String {
          made read-only {:.1} blocks in {:.1} calls {:.3} ms (written before the guard {:.1}); faults {:.1} {:.3} ms; \
          opened by writes not faulting {:.1} in {:.1} calls {:.3} ms; forgotten {:.1}; \
          read-only now {}; {}; transitions hot>cold {:.1} hot>immutable {:.1} cold>hot {:.1} immutable>hot {:.1} >card {:.1}; \
-         views: write faults {:.1}, opened ahead with them {:.1}, guards left for the end of the submission {:.1}, \
+         views: write faults {:.1}, guards left for the end of the submission {:.1}, \
          guarded there {:.1} blocks in {:.1} calls",
         mb(C::Asked),
         mb(C::Skipped),
@@ -1242,7 +1494,6 @@ fn line(frames: f64) -> String {
         v(C::ImmutableHot),
         v(C::ToCard),
         v(C::ViewFaults),
-        v(C::OpenedAhead),
         v(C::Deferred),
         v(C::Rearmed),
         v(C::RearmRuns),

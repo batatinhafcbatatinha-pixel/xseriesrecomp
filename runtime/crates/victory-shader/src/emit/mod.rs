@@ -82,6 +82,7 @@
 
 mod bitcode;
 mod container;
+mod elect;
 #[cfg(all(test, windows))]
 mod corpus_tests;
 #[cfg(all(test, windows))]
@@ -95,7 +96,10 @@ mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 mod lower;
+#[cfg(test)]
+mod memplan_tests;
 mod own_bits;
+pub mod proven;
 #[cfg(all(test, windows))]
 mod permlane_tests;
 mod rect;
@@ -117,6 +121,7 @@ mod waterfall_tests;
 #[cfg(all(test, windows))]
 mod wave64_tests;
 mod wave;
+mod wave_form;
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
@@ -413,7 +418,8 @@ pub(crate) fn mem() -> bool {
     if let Some(on) = lower::TEST_MEM.get() {
         return on;
     }
-    mem_level() >= 1
+    // `VICTORY_GPU_MEM` takes these forms in (one switch for how programs reach memory).
+    mem_level() >= 1 || gpu_mem()
 }
 
 /// The f16 widening without a mask (`VICTORY_SHADER_MEM=2`).
@@ -441,6 +447,68 @@ pub(crate) fn branch_loads() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_SHADER_BRANCH_LOADS").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// `VICTORY_WAVE_EXCHANGE=1` (off when unset): the halves of a console wave64 program run as
+/// two host waves of 32 exchange a value through LDS with one group barrier where there were
+/// two. Each console wave has two exchange buffers instead of one; within a block exchanges
+/// take them in turn, so the barrier between one exchange's writes and its reads also orders
+/// the exchange before it (its reads) before the one after it (its writes to that buffer); the
+/// barrier that let the buffer be written again is made at the end of the block only where some
+/// way on from there writes that buffer before it meets a group barrier
+/// (`lower::Lower::exchange_halves`). The same values are exchanged. Part of the translation:
+/// the shader cache keys on it through `VICTORY_SHADER_SWITCHES`.
+pub(crate) fn exchange_once() -> bool {
+    #[cfg(test)]
+    if let Some(on) = lower::TEST_EXCHANGE_ONCE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_WAVE_EXCHANGE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `VICTORY_SHADER_CONST_FLOAT=1` (off when unset): console float maxima, minima and medians
+/// against constants without the code that only matters for operands that are not constants:
+/// - a maximum or minimum (`v_max_f32`, `v_min_f32`, the three-operand forms) skips the code
+///   that orders -0 below +0 where it cannot change the result (`lower::Lower::max_min`): a
+///   constant with a nonzero magnitude (a NaN too) is never one of two zeros (the host's
+///   FMax/FMin as it is); a maximum against +0 or a minimum against -0 is that zero wherever
+///   the host's result is a zero (one comparison and a select). The same bits as the full form.
+/// - a median (`v_med3_f32`) of a value between two ordered constants is a maximum then a
+///   minimum (`lower::Lower::med3`, the form hosts of the console's kind take): the lower
+///   constant for a NaN as in the full form, which also leaves the order of zeros to the
+///   host's FMax/FMin.
+/// Part of the translation: the shader cache keys on it through `VICTORY_SHADER_SWITCHES`.
+pub(crate) fn const_float() -> bool {
+    #[cfg(test)]
+    if let Some(on) = lower::TEST_CONST_FLOAT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_SHADER_CONST_FLOAT").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `VICTORY_GPU_MEM=1` (off when unset): how a program reaches memory is planned per program
+/// instead of access by access, every form exact:
+/// - title memory by address: one page-directory read per address pair for all its constant
+///   offsets, in any block it dominates, and the notes for the host in one branch at the end
+///   of a block (`emit/memplan.rs`);
+/// - the dwords of one scalar buffer load four at a time, with the alignment the byte's known
+///   low bits give (`lower.rs` `raw_dwords`, `raw_align`), and the forms of
+///   [`mem`] (`VICTORY_SHADER_MEM=1`);
+/// - a read an identical dominating read already made, with no store on the way, reused
+///   (`bitcode/memopt.rs`).
+///
+/// Part of the translation: the shader cache keys on it through `VICTORY_SHADER_SWITCHES`;
+/// `victory-gpu` reads the same switch for its side (the directory's extra page, windows on
+/// the card ranked by binds: `shadow.rs` `gpu_mem_rank`).
+pub fn gpu_mem() -> bool {
+    #[cfg(test)]
+    if let Some(on) = lower::TEST_GPU_MEM.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_GPU_MEM").is_ok_and(|v| v.trim() == "1"))
+}
+
 fn mem_level() -> u32 {
     static LEVEL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *LEVEL.get_or_init(|| std::env::var("VICTORY_SHADER_MEM").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
@@ -448,9 +516,8 @@ fn mem_level() -> u32 {
 
 /// The level of `VICTORY_SHADER_LEAN` (0 when unset): 1 as [`lean`]; 2 adds, in the structured
 /// form and the lowering, writes under a lane guard whose masked lanes nothing reads keep no
-/// old value (no select) (`structure::Structured::quiet`); 3 adds `bitcode::opt::VECTOR`
-/// (consecutive aligned one-dword raw loads become one load of 2 or 4, sums of constants
-/// folded into one); 4 adds the start-up making of the early pipelines in the background
+/// old value (no select) (`structure::Structured::quiet`); 3 adds nothing now (it added
+/// `bitcode::opt::VECTOR`, removed: it never matched a real load); 4 adds the start-up making of the early pipelines in the background
 /// (`victory_gpu::pipeline::known::prewarm`).
 pub fn lean_level() -> u32 {
     #[cfg(test)]
@@ -3957,4 +4024,65 @@ mod barycentric_tests {
         let words = [0xC812_0000, e0, e1, S_ENDPGM];
         assert!(pixel(&words, PERSP_CENTER).is_err());
     }
+}
+
+/// The module builder and shader scaffold (handles, metadata, container) for a second
+/// translator outside this crate (`victory-xlat`, wave 11): the same host binding scheme, so
+/// both translations of one program bind and run alike. Visibility only; nothing here changes
+/// what [`translate`] emits.
+#[doc(hidden)]
+pub mod door {
+    pub use super::bitcode::{Attr, Bin, Cast, Module, Rmw, Tag, Term, Ty, V, pred};
+    pub use super::lower::{Hints, with_hints};
+    pub use super::shader::{Shader, Types, flags};
+}
+
+/// The old translation of a compute program whose earlier stages ran, without a container
+/// (compute programs have no signatures): for comparing a second translator's output with
+/// this one's on the same program (`victory-xlat`'s tests and tools).
+#[doc(hidden)]
+pub fn lower_compute(
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
+    let l = lower::lower(&lower::Parts {
+        native,
+        p,
+        st,
+        io,
+        res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    })?;
+    let static_samplers = l
+        .samplers
+        .iter()
+        .enumerate()
+        .map(|(n, &w)| {
+            let mut s = StaticSampler::from_words(w);
+            if l.cmp_samplers >> n & 1 != 0 {
+                s.filter |= 0x80;
+            }
+            s
+        })
+        .collect();
+    Ok(HostShader {
+        stage: native.stage,
+        dxil: l.dxil,
+        user_data: l.user_data,
+        samplers: l.samplers,
+        static_samplers,
+        root_cbvs: l.root_cbvs,
+        root_srvs: l.root_srvs,
+        raw_constants: l.raw_constants,
+        root_uavs: l.root_uavs,
+        root_indexed_views: res.root_indexed_views.clone(),
+        wave_pairs: l.wave_pairs,
+        wave_form: l.wave_form,
+    })
 }

@@ -1,0 +1,29 @@
+{
+ "name": "long_session",
+ "description": "Loop of walk, camera sweeps, vehicle, travel, 33+ min total.",
+ "steps": [
+  {
+   "wait": 5
+  },
+  {
+   "repeat": 4,
+   "steps": [
+    {
+     "include": "walk"
+    },
+    {
+     "include": "camera_sweeps"
+    },
+    {
+     "include": "vehicle"
+    },
+    {
+     "include": "travel"
+    },
+    {
+     "include": "transition"
+    }
+   ]
+  }
+ ]
+}

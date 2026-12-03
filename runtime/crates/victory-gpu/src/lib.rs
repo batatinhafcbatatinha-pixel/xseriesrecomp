@@ -86,6 +86,7 @@ mod primitive;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod progress;
 pub mod query;
+pub mod title_clock;
 pub mod queue;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod replay;
@@ -93,6 +94,10 @@ pub mod replay;
 mod readcensus;
 #[cfg(windows)]
 mod feedback;
+mod coherence;
+mod frametimes;
+#[cfg(test)]
+mod test_serial;
 #[cfg(windows)]
 mod residency;
 #[cfg(windows)]
@@ -127,6 +132,27 @@ pub fn title_commit_lazily() -> bool {
 }
 #[cfg(windows)]
 pub const TITLE_LAZY_MIN: usize = ram::lazy::LAZY_MIN;
+/// The runtime mapped `[at, at + len)` as a view of its own of the title's
+/// physical-page `section` from byte `offset` on (the memory census counts
+/// the pages it shares with the title's views once).
+#[cfg(windows)]
+pub fn ram_runtime_view(at: usize, len: usize, section: usize, offset: u64) {
+    ram::owners::note_view(at, len, ram::owners::Owner::RuntimeViews, section, offset);
+}
+/// `VICTORY_RAM=2`: the structural cuts are on (the HLE's views of its
+/// sections lie above the title's range and let go of parked pages,
+/// `ram::parked`).
+#[cfg(windows)]
+pub fn ram_structural() -> bool {
+    ram::structural()
+}
+#[cfg(windows)]
+pub use ram::parked::{Event as RamParked, event as ram_parked, register as ram_parked_pass};
+/// The view [`ram_runtime_view`] told of at `at` is unmapped.
+#[cfg(windows)]
+pub fn ram_runtime_view_gone(at: usize) {
+    ram::owners::forget(at);
+}
 #[cfg(windows)]
 pub use ram::lazy::{commit as title_lazy_commit, forget as title_lazy_forget, query_fix as title_lazy_query_fix, reserved as title_lazy_reserved};
 #[cfg(windows)]
@@ -147,6 +173,8 @@ mod texture;
 pub mod timeline;
 #[cfg(windows)]
 pub mod titlewrite;
+/// The card's work per frame, the title's and the layer's (`VICTORY_GPU_WORK`).
+mod work;
 #[cfg(windows)]
 mod upload;
 #[cfg(windows)]
@@ -195,7 +223,8 @@ pub fn switched(switch: &str) -> Option<bool> {
 /// What the frame is at (`copystat::phase`), for the sampling profiler.
 #[cfg(all(windows, feature = "diagnostics"))]
 pub fn frame_phase() -> u32 {
-    copystat::phase()
+    // 0x100: a kernel write-watch asking has waited half a millisecond or more.
+    copystat::phase() | if watch::asking_long() { 0x100 } else { 0 }
 }
 
 /// Frames the title has begun (its frame waits that ended), for logs.

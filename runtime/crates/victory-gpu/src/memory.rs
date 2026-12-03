@@ -222,7 +222,10 @@ pub(crate) struct Ready {
 impl Memory {
     fn new() -> Option<Memory> {
         let host = host()?;
-        let bytes = u64::from(MEMORY_PAGES) * 8;
+        // `VICTORY_GPU_MEM`: a translated program reads a page's entry with the next page's
+        // (`victory_shader` `emit/memplan.rs`), the last one's with one past the end: a page
+        // more, never filled.
+        let bytes = u64::from(MEMORY_PAGES) * 8 + if victory_shader::emit::gpu_mem() { PAGE } else { 0 };
         // Zeroed, and watched for writes as the title's memory is.
         let entries = crate::upload::reserve(bytes as usize)?;
         let directory = crate::shadow::by_address(entries as u64, bytes)?;

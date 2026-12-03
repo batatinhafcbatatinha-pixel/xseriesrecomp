@@ -2406,6 +2406,9 @@ fn typed_non_d16_table_load_preserves_integer_bits() {
 /// plain ones give, on the hardware adapter and on WARP.
 #[test]
 fn ir_forms_give_what_the_plain_ones_give() {
+    // Measures its own switch against the translation of today: not the pipeline's forms.
+    crate::ir::opt::TEST_PIPE.set(Some(false));
+    super::lower::TEST_GPU_MEM.set(Some(false));
     let vopc = |op: u32, src0: u16, vsrc1: u8| 0x7C00_0000 | op << 17 | u32::from(vsrc1) << 9 | u32::from(src0);
     let (add, sub, mul, cndmask) = (0x03, 0x04, 0x08, 0x01);
     let bodies: [(&str, Vec<u32>); 5] = [
@@ -2476,4 +2479,224 @@ fn ir_forms_give_what_the_plain_ones_give() {
             assert_eq!(was, is, "{name} of {:?}", case.map(f32::from_bits));
         }
     }
+}
+
+/// [`build_valu_cs`] with `VICTORY_SHADER_CONST_FLOAT` on or off (this thread's setting).
+fn build_const_float(body: &[u32], on: bool) -> HostShader {
+    let was = lower::TEST_CONST_FLOAT.replace(Some(on));
+    let shader = build_valu_cs(body);
+    lower::TEST_CONST_FLOAT.set(was);
+    shader
+}
+
+/// `VICTORY_SHADER_CONST_FLOAT=1`: maxima and minima against constants (+0, 1.0) and a median
+/// between 0 and 1.0 give the bits of the full form, on the hardware and WARP: zeros of
+/// either sign, NaN, infinities. Their code is shorter.
+#[test]
+fn constant_maxima_minima_and_medians_keep_their_bits() {
+    // Measures its own switch against the translation of today: not the pipeline's forms.
+    crate::ir::opt::TEST_PIPE.set(Some(false));
+    super::lower::TEST_GPU_MEM.set(Some(false));
+    let (pz, nz, nan) = (0u32, 0x8000_0000u32, f32::NAN.to_bits());
+    let f = f32::to_bits;
+    let inputs: Vec<[u32; 4]> = [pz, nz, f(-1.0), f(0.25), f(2.0), nan, f(f32::INFINITY), f(f32::NEG_INFINITY)]
+        .iter()
+        .map(|&x| [x, 0, 0, 0])
+        .collect();
+    // (name, body, the console's result for v1)
+    type Want = fn(u32) -> u32;
+    let cases: [(&str, [u32; 2], Want); 4] = [
+        // v_max_f32 v0, v1, 0: +0 wherever the result is a zero, a NaN gives +0
+        ("max(x, +0)", vop3(0x110, 0, vgpr(1), 128, 0), |x| {
+            let v = f32::from_bits(x);
+            if v.is_nan() || v <= 0.0 { 0 } else { x }
+        }),
+        // v_min_f32 v0, v1, 1.0
+        ("min(x, 1)", vop3(0x10F, 0, vgpr(1), 242, 0), |x| {
+            let v = f32::from_bits(x);
+            if v.is_nan() || v > 1.0 { 1.0f32.to_bits() } else { x }
+        }),
+        // v_max_f32 v0, v1, -1.0
+        ("max(x, -1)", vop3(0x110, 0, vgpr(1), 243, 0), |x| {
+            let v = f32::from_bits(x);
+            if v.is_nan() || v < -1.0 { (-1.0f32).to_bits() } else { x }
+        }),
+        // v_min_f32 v0, v1, 0: of two zeros -0 below +0
+        ("min(x, +0)", vop3(0x10F, 0, vgpr(1), 128, 0), |x| {
+            let v = f32::from_bits(x);
+            if v.is_nan() || v > 0.0 || x == 0 { 0 } else { x }
+        }),
+    ];
+    for (name, body, want) in cases {
+        let (off, on) = (build_const_float(&body, false), build_const_float(&body, true));
+        assert!(on.dxil.len() <= off.dxil.len(), "{name}: no longer");
+        run_cases(&on, &inputs, |backend, _, inp, got| {
+            assert_eq!(got, want(inp[0]), "{backend}: {name} of {:#010x}", inp[0]);
+        });
+    }
+    // v_med3_f32 v0, v1, 0, 1.0: a clamp; a NaN gives the lower constant
+    let body = vop3(0x157, 0, vgpr(1), 128, 242);
+    let shader = build_const_float(&body, true);
+    let clamp_cases: Vec<[u32; 4]> = [f(-1.0), f(0.25), f(2.0), nan, f(f32::INFINITY), f(f32::NEG_INFINITY)]
+        .iter()
+        .map(|&x| [x, 0, 0, 0])
+        .collect();
+    run_cases(&shader, &clamp_cases, |backend, _, inp, got| {
+        let v = f32::from_bits(inp[0]);
+        let want = if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
+        assert_eq!(got, want.to_bits(), "{backend}: med3({v}, 0, 1)");
+    });
+}
+
+/// The shorter forms' size: a maximum against +0 and a clamp between constants are fewer
+/// instructions with `VICTORY_SHADER_CONST_FLOAT=1`; a maximum of two registers is the same.
+#[test]
+fn constant_operands_make_shorter_maxima_and_medians() {
+    // (the census keeps the modules this thread wrote since it was last asked)
+    let count = |body: &[u32], on: bool| {
+        let _ = super::census::take(&[]);
+        let s = build_const_float(body, on);
+        super::census::take(&s.dxil).expect("counted").counts[0]
+    };
+    for body in [vop3(0x110, 0, vgpr(1), 128, 0), vop3(0x157, 0, vgpr(1), 128, 242), vop3(0x110, 0, vgpr(1), 242, 0)] {
+        let (off, on) = (count(&body, false), count(&body, true));
+        assert!(on < off, "{body:x?}: {off} -> {on}");
+    }
+    let body = vop3(0x110, 0, vgpr(1), vgpr(2), 0);
+    assert_eq!(count(&body, true), count(&body, false));
+}
+
+/// `VICTORY_SHADER_PIPE`'s pipeline (`bitcode::pipe`: guarded sequences without a select per
+/// write, shift and mask chains, the passes to a fixed point), alone and with `VICTORY_GPU_MEM`
+/// (its read reuse a pass of the rounds), gives, bit for bit, what the plain translation gives, on the hardware adapter and on WARP: lanes in and out of one guard
+/// and of a guard within a guard, floats of every kind (zeros of both signs, infinities, NaNs,
+/// denormals), integers at the 24-bit and sign edges.
+#[test]
+fn pipeline_gives_what_the_plain_translation_gives() {
+    let vopc = |op: u32, src0: u16, vsrc1: u8| 0x7C00_0000 | op << 17 | u32::from(vsrc1) << 9 | u32::from(src0);
+    let and_saveexec = |sdst: u8| 0xBE80_0000 | u32::from(sdst) << 16 | 0x3C << 8 | 106;
+    let restore = |from: u8| s_mov_b32(126, from);
+    let k = |n: u16| 128 + n;
+    let load = |vdata: u8, byte_off: u16| {
+        let [a, b] = buffer_store_dword(vdata, 8, byte_off);
+        [a & !(0x7F << 18) | 0x0C << 18, b]
+    };
+    let bodies: [(&str, Vec<u32>); 5] = [
+        (
+            // The same read before and behind a scalar branch (`VICTORY_GPU_MEM`'s reuse).
+            "a read again behind a branch",
+            [
+                vec![vop1(0x001, 6, vgpr(1))],   // v6 = v1
+                load(5, 4).to_vec(),             // v5 = mem[4]
+                vec![0xBF06_0100, 0xBF85_0002],  // s_cmp_eq_u32 s0, s1; s_cbranch_scc1 over the read
+                load(6, 4).to_vec(),             // v6 = mem[4]
+                vec![vop2(0x25, 0, vgpr(5), 6)], // v0 = v5 + v6
+            ]
+            .concat(),
+        ),
+        (
+            "guarded float sequence",
+            vec![
+                vopc(0x04, vgpr(1), 2),      // v_cmp_gt_f32 vcc, v1, v2
+                and_saveexec(12),            // exec &= vcc
+                vop2(0x03, 5, vgpr(1), 2),   // v5 = v1 + v2
+                vop2(0x08, 5, vgpr(5), 3),   // v5 = v5 * v3
+                vop2(0x07, 6, vgpr(5), 4),   // v6 = legacy(v5, v4)
+                vop2(0x04, 0, vgpr(6), 1),   // v0 = v6 - v1
+                restore(12),
+            ],
+        ),
+        (
+            "guard within a guard",
+            vec![
+                vopc(0x04, vgpr(1), 2),      // v_cmp_gt_f32 vcc, v1, v2
+                and_saveexec(12),
+                vop2(0x03, 5, vgpr(1), 2),   // v5 = v1 + v2
+                vop2(0x08, 0, vgpr(5), 3),   // v0 = v5 * v3
+                vopc(0x01, vgpr(5), 4),      // v_cmp_lt_f32 vcc, v5, v4
+                and_saveexec(13),
+                vop2(0x08, 0, vgpr(0), 3),   // v0 = v0 * v3
+                vop2(0x03, 0, vgpr(0), 5),   // v0 = v0 + v5
+                restore(13),
+                vop2(0x04, 0, vgpr(0), 4),   // v0 = v0 - v4
+                restore(12),
+            ],
+        ),
+        (
+            "integer chains under a guard",
+            vec![
+                vopc(0xc4, vgpr(1), 2),      // v_cmp_gt_u32 vcc, v1, v2
+                and_saveexec(12),
+                vop2(0x1a, 5, k(8), 1),      // v5 = v1 << 8
+                vop2(0x16, 5, k(8), 5),      // v5 = v5 >> 8
+                vop2(0x0b, 5, vgpr(5), 3),   // v5 = v_mul_u32_u24(v5, v3)
+                vop2(0x1b, 6, k(63), 5),     // v6 = v5 & 63
+                vop2(0x09, 0, vgpr(6), 2),   // v0 = v_mul_i32_i24(v6, v2)
+                vop2(0x25, 0, vgpr(0), 5),   // v0 = v0 + v5
+                restore(12),
+            ],
+        ),
+        (
+            "masks of shifts",
+            vec![
+                vop2(0x16, 5, k(4), 1),      // v5 = v1 >> 4
+                vop2(0x16, 5, k(20), 5),     // v5 = v5 >> 20
+                vop2(0x1b, 5, k(63), 5),     // v5 = v5 & 63
+                vop2(0x1a, 6, k(3), 2),      // v6 = v2 << 3
+                vop2(0x1b, 6, k(7), 6),      // v6 = v6 & 7 (always 0)
+                vop2(0x0b, 0, vgpr(5), 3),   // v0 = v_mul_u32_u24(v5, v3)
+                vop2(0x25, 0, vgpr(0), 6),   // v0 = v0 + v6
+            ],
+        ),
+    ];
+    let numbers = [
+        0.0f32.to_bits(),
+        (-0.0f32).to_bits(),
+        1.0f32.to_bits(),
+        (-1.5f32).to_bits(),
+        3e38f32.to_bits(),
+        f32::INFINITY.to_bits(),
+        f32::NEG_INFINITY.to_bits(),
+        f32::NAN.to_bits(),
+        0x7FC0_1234,
+        1e-40f32.to_bits(),
+        0x00FF_FFFF,
+        0x0100_0000,
+        0x8000_0000,
+        0xFFFF_FFFF,
+        12_345_678,
+        1,
+    ];
+    let mut cases = Vec::new();
+    for (i, &x) in numbers.iter().enumerate() {
+        for (j, &y) in numbers.iter().enumerate() {
+            let z = numbers[(3 * i + j) % numbers.len()];
+            let w = numbers[(i + 7 * j) % numbers.len()];
+            cases.push([x, y, z, w]);
+        }
+    }
+    let mut differ = false;
+    for (name, body) in bodies {
+        let mut got: Vec<Vec<(String, u32)>> = Vec::new();
+        let mut written = Vec::new();
+        // Neither switch, the pipeline, `VICTORY_GPU_MEM`, both.
+        for (pipe, mem) in [(false, false), (true, false), (false, true), (true, true)] {
+            crate::ir::opt::TEST_PIPE.set(Some(pipe));
+            super::lower::TEST_GPU_MEM.set(Some(mem));
+            let shader = build_valu_cs(&body);
+            crate::ir::opt::TEST_PIPE.set(None);
+            super::lower::TEST_GPU_MEM.set(None);
+            written.push(shader.dxil.clone());
+            let mut all = Vec::new();
+            run_cases(&shader, &cases, |backend, _, _, r| all.push((backend.to_owned(), r)));
+            got.push(all);
+        }
+        differ |= written[0] != written[1];
+        for n in 1..got.len() {
+            for (case, (was, is)) in cases.iter().zip(got[0].iter().zip(&got[n])) {
+                assert_eq!(was, is, "{name} (switches {n}) of {case:#x?}");
+            }
+        }
+    }
+    assert!(differ, "the pipeline changed nothing");
 }

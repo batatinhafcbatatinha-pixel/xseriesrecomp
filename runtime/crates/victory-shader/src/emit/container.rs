@@ -5,7 +5,7 @@
 
 /// One signature element: one row (D3D12 links stages by semantic).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SigElement {
+pub struct SigElement {
     pub name: String,
     pub index: u32,
     /// DXIL semantic kind (0 arbitrary, 1 vertex id, 3 position, 16 target...).

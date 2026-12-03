@@ -337,6 +337,36 @@ fn layout(size: usize, attributes: u64) -> Option<Layout> {
     Layout::from_size_align(size.checked_add(align)?, align).ok()
 }
 
+/// Smallest block of [`XMemAllocDefault`] that `VICTORY_ALLOC_WATCH=1` gives
+/// write-watched memory.
+const WATCHED_ALLOC_MIN: usize = 1 << 20;
+
+/// Blocks [`XMemAllocDefault`] made as write-watched reservations, by
+/// address, for [`XMemFreeDefault`].
+static WATCHED_ALLOCS: Mutex<std::collections::BTreeSet<usize>> = Mutex::new(std::collections::BTreeSet::new());
+
+/// Whether an [`XMemAllocDefault`] block is made as a write-watched
+/// reservation of its own (`VICTORY_ALLOC_WATCH=1`; off unless exactly `1`,
+/// read once).
+///
+/// The host heap's big blocks are plain private memory: the GPU side cannot
+/// ask what the title wrote of them, so a copy of one is made whole at every
+/// refresh (a 21 MB block that shaders write and the card fetches back every
+/// frame: 40 MB a frame, 6 to 9 ms of CPU, and the same sent up). Made as
+/// `XMemVirtualAlloc` makes its reservations (write-watched), the pages the
+/// title wrote are known and only they are copied; landings of fetched data
+/// are told apart by the same machinery as for every other watched copy.
+/// Blocks aligned to more than 64 KiB stay in the host heap; so do those
+/// below [`WATCHED_ALLOC_MIN`].
+///
+/// How a picture could break: as for any write-watched copy; the block lies
+/// in the title's address range (below 2^40) instead of above it, as the
+/// 32-bit-address blocks and every reservation do.
+fn watched_alloc(size: usize, attributes: u64) -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_ALLOC_WATCH").is_some_and(|v| v == "1"));
+    *ON && size >= WATCHED_ALLOC_MIN && attributes >> ALIGNMENT_SHIFT & 0x1f <= 16
+}
+
 type AllocRoutine = extern "system" fn(usize, u64) -> *mut c_void;
 type FreeRoutine = extern "system" fn(*mut c_void, u64);
 
@@ -406,6 +436,14 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
             PAGE_READWRITE,
         );
     }
+    if watched_alloc(size, attributes) {
+        let at = XMemVirtualAlloc(std::ptr::null_mut(), size, MEM_RESERVE | MEM_COMMIT, GRAPHICS, PAGE_READWRITE);
+        if !at.is_null() {
+            WATCHED_ALLOCS.lock().unwrap_or_else(|e| e.into_inner()).insert(at as usize);
+            return at;
+        }
+        // (Out of address space or memory: the host heap may still have it.)
+    }
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
     };
@@ -439,6 +477,13 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
+            // (Made by `XMemVirtualAlloc`, lazily when big: its range goes.)
+            victory_gpu::title_lazy_forget(address as usize, 0);
+            VirtualFree(address, 0, MEM_RELEASE);
+            return;
+        }
+        if WATCHED_ALLOCS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(address as usize)) {
+            victory_gpu::title_lazy_forget(address as usize, 0);
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }
@@ -488,23 +533,46 @@ impl Section {
     /// guards asking for the same lock. One view of the section, kept,
     /// costs that once per page.
     /// `VICTORY_SECTION_WINDOW=0`: a view for each write, as before.
-    fn window(&self, index: usize, n: usize) -> Option<usize> {
+    ///
+    ///
+    /// With `VICTORY_RAM=2` (`victory_gpu::ram_structural`) the view is
+    /// mapped above the title's range ([`map_above_title`]), and the pages
+    /// no view of the title's shows any more leave the working set a while
+    /// after ([`parked_pass`]).
+    fn window(&self, index: usize, n: usize) -> Option<Span> {
+        self.window_as(index, n, victory_gpu::ram_structural())
+    }
+
+    /// [`Section::window`]; `high`: the view mapped above the title's range.
+    fn window_as(&self, index: usize, n: usize, high: bool) -> Option<Span> {
         use std::sync::atomic::Ordering;
         use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
         static ON: LazyLock<bool> =
             LazyLock::new(|| std::env::var_os("VICTORY_SECTION_WINDOW").is_none_or(|v| v != "0"));
-        if !*ON || index + n > self.pages {
+        if !*ON || n == 0 || index + n > self.pages {
             return None;
         }
         let base = *self.window.get_or_init(|| {
-            // SAFETY: the whole of a section we own.
-            unsafe { MapViewOfFile(self.handle, FILE_MAP_WRITE, 0, 0, self.pages * PAGE) }.Value as usize
+            if high {
+                victory_gpu::ram_parked_pass(parked_pass);
+            }
+            let base = if high {
+                map_above_title(self.handle, 0, self.pages * PAGE)
+            } else {
+                // SAFETY: the whole of a section we own.
+                unsafe { MapViewOfFile(self.handle, FILE_MAP_WRITE, 0, 0, self.pages * PAGE) }.Value as usize
+            };
+            // For the memory census.
+            if base != 0 {
+                victory_gpu::ram_runtime_view(base, self.pages * PAGE, self.handle as usize, 0);
+            }
+            base
         });
         if base == 0 {
             return None;
         }
         if self.whole {
-            return Some(base + index * PAGE);
+            return Some(Span { at: base + index * PAGE });
         }
         let missing = |page: usize| self.committed[page / 64].load(Ordering::Acquire) >> (page % 64) & 1 == 0;
         let mut page = index;
@@ -525,8 +593,38 @@ impl Section {
             }
             page += run;
         }
-        Some(base + index * PAGE)
+        Some(Span { at: base + index * PAGE })
     }
+}
+
+/// Where pages of a section can be reached through our view of it
+/// ([`Section::window`]): the address of the first page asked for.
+#[derive(Clone, Copy)]
+struct Span {
+    at: usize,
+}
+
+/// Where views of ours go with `VICTORY_RAM=2`: at or above this, past every
+/// address the title can be given (`address_range`: 40 bits without a
+/// field, 46 at most), so that no view of ours ever takes addresses the
+/// title may ask for by number.
+const ABOVE_TITLE: usize = 1 << 46;
+
+/// Maps `len` bytes of `section` from `offset` on, read-write, at an address
+/// at or above [`ABOVE_TITLE`]; 0 if the host refuses.
+fn map_above_title(section: HANDLE, offset: u64, len: usize) -> usize {
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: ABOVE_TITLE as *mut c_void,
+        HighestEndingAddress: std::ptr::null_mut(),
+        Alignment: 0,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    // SAFETY: pages of a section we own, mapped where the system finds room
+    // above the title's range; the parameter outlives the call.
+    unsafe { MapViewOfFile3(section, GetCurrentProcess(), std::ptr::null(), offset, len, 0, PAGE_READWRITE, &mut parameter, 1) }.Value
+        as usize
 }
 
 impl Section {
@@ -570,6 +668,7 @@ impl Drop for Section {
         if let Some(&base) = self.window.get()
             && base != 0
         {
+            victory_gpu::ram_runtime_view_gone(base);
             // SAFETY: our view; whoever writes through it holds the section.
             unsafe {
                 UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
@@ -679,6 +778,128 @@ const SHORT: usize = 64;
 /// Taken after [`PHYSICAL`] where both are.
 static SHOWN: LazyLock<RwLock<Shown>> = LazyLock::new(Default::default);
 
+/// `VICTORY_RAM=2`: runs of section pages that stopped being shown by any
+/// view of the title's (section, first page, pages, since when). Taken
+/// after [`SHOWN`].
+static PARKED: Mutex<Vec<(std::sync::Weak<Section>, usize, usize, std::time::Instant)>> = Mutex::new(Vec::new());
+/// Pages [`parked_pass`] took out of the working set and nothing has shown
+/// since: (section's `Arc` address, page).
+static LET_GO: LazyLock<Mutex<std::collections::HashSet<(usize, usize)>>> = LazyLock::new(Default::default);
+/// How long a page stays parked before it leaves the working set: the
+/// title moves pages between addresses all the time (an unmap and a map
+/// within milliseconds); a page still unshown after this is data no view
+/// of the title's wants now.
+const PARKED_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Views in our books alone that our side has not read through for `idle`
+/// ms (at `now`): their pages leave the working set through our view of
+/// the section (a page a mapped view of the title's also shows stays in
+/// memory through that view). They are live title memory, but most are
+/// not read again for long (run 713: 1.5 GB of them out of memory with no
+/// hard faults); the next read brings them back (counted). The pages let
+/// go.
+fn soft_views_out(now: u64, idle: u64) -> u64 {
+    let idle_views: Vec<(usize, Span, Arc<AtomicU64>)> = {
+        let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
+        lazy.values()
+            .filter(|v| {
+                let stamp = v.3.load(Ordering::Relaxed);
+                stamp & LET_GONE == 0 && now.saturating_sub(stamp) >= idle
+            })
+            .map(|v| (v.0, v.2, v.3.clone()))
+            .collect()
+    };
+    let mut pages = 0u64;
+    for (len, span, stamp) in idle_views {
+        let was = stamp.load(Ordering::Relaxed);
+        // (A read since the look keeps them.)
+        if was & LET_GONE != 0 || stamp.compare_exchange(was, was | LET_GONE, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+            continue;
+        }
+        // SAFETY: committed pages of our own view of the section ([`map_lazy`]
+        // committed them); their bytes stay in the section.
+        unsafe { windows_sys::Win32::System::Memory::VirtualUnlock(span.at as *const c_void, len) };
+        pages += (len / PAGE) as u64;
+    }
+    pages
+}
+
+/// A view of the title's shows `n` pages from `index` of `section` again:
+/// those let go come back (counted: what letting them go cost).
+fn came_back(section: usize, index: usize, n: usize) {
+    let mut gone = LET_GO.lock().unwrap_or_else(|e| e.into_inner());
+    if gone.is_empty() {
+        return;
+    }
+    let back = (index..index + n).filter(|&i| gone.remove(&(section, i))).count();
+    if back > 0 {
+        victory_gpu::ram_parked(victory_gpu::RamParked::CameBack, back as u64);
+    }
+}
+
+/// `VICTORY_RAM=2`, from the memory thread every few seconds
+/// (`victory_gpu::ram_parked_pass`): pages parked for [`PARKED_AFTER`] that
+/// no view of the title's shows still leave the working set through our
+/// view of their section (`VirtualUnlock`; the section keeps their bytes,
+/// and the system may write them out and reuse the memory). Before this,
+/// our whole-section view held every page it ever touched in memory, for
+/// nobody.
+fn parked_pass() {
+    let began = std::time::Instant::now();
+    let soft = soft_views_out(since_start(), PARKED_AFTER.as_millis() as u64);
+    let due: Vec<(std::sync::Weak<Section>, usize, usize, std::time::Instant)> = {
+        let mut parked = PARKED.lock().unwrap_or_else(|e| e.into_inner());
+        let (due, wait): (Vec<_>, Vec<_>) = parked.drain(..).partition(|e| began.duration_since(e.3) >= PARKED_AFTER);
+        *parked = wait;
+        due
+    };
+    if due.is_empty() {
+        if soft > 0 {
+            victory_gpu::ram_parked(victory_gpu::RamParked::LetGo, soft);
+            victory_gpu::ram_parked(victory_gpu::RamParked::PassUs, began.elapsed().as_micros() as u64);
+        }
+        return;
+    }
+    // Still unshown, by section: (our view's address, section key, page, pages).
+    let mut runs: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut held: Vec<Arc<Section>> = Vec::new();
+    {
+        let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+        for (section, first, count, _) in due {
+            let Some(section) = section.upgrade() else { continue };
+            let Some(&base) = section.window.get().filter(|&&b| b != 0) else { continue };
+            let key = Arc::as_ptr(&section) as usize;
+            for index in first..first + count {
+                if shown.shows(key, index) {
+                    continue;
+                }
+                match runs.last_mut() {
+                    Some((at, k, i, n)) if *k == key && *i + *n == index && *at + *n * PAGE == base + index * PAGE => *n += 1,
+                    _ => runs.push((base + index * PAGE, key, index, 1)),
+                }
+            }
+            held.push(section);
+        }
+    }
+    let mut pages = 0u64;
+    for &(at, _, _, n) in &runs {
+        // SAFETY: committed pages of our own view of a section we hold;
+        // unlocking pages that are not locked takes them out of the working
+        // set (and fails, as expected). Their bytes stay in the section.
+        unsafe { windows_sys::Win32::System::Memory::VirtualUnlock(at as *const c_void, n * PAGE) };
+        pages += n as u64;
+    }
+    {
+        let mut gone = LET_GO.lock().unwrap_or_else(|e| e.into_inner());
+        for &(_, key, index, n) in &runs {
+            gone.extend((index..index + n).map(|i| (key, i)));
+        }
+    }
+    drop(held);
+    victory_gpu::ram_parked(victory_gpu::RamParked::LetGo, pages + soft);
+    victory_gpu::ram_parked(victory_gpu::RamParked::PassUs, began.elapsed().as_micros() as u64);
+}
+
 fn shown_mut() -> RwLockWriteGuard<'static, Shown> {
     SHOWN.write().unwrap_or_else(|e| e.into_inner())
 }
@@ -686,6 +907,9 @@ fn shown_mut() -> RwLockWriteGuard<'static, Shown> {
 impl Shown {
     fn note(&mut self, base: usize, len: usize, slice: &Slice) {
         let section = Arc::as_ptr(&slice.section) as usize;
+        if victory_gpu::ram_structural() {
+            came_back(section, slice.index, len / PAGE);
+        }
         if len / PAGE > SHORT {
             self.long.push((base, len, section, slice.index));
             return;
@@ -696,20 +920,53 @@ impl Shown {
     }
 
     fn forget(&mut self, base: usize, len: usize, slice: &Slice) {
+        let section = Arc::as_ptr(&slice.section) as usize;
         if len / PAGE > SHORT {
             self.long.retain(|view| view.0 != base);
-            return;
-        }
-        let section = Arc::as_ptr(&slice.section) as usize;
-        for k in 0..len / PAGE {
-            let key = (section, slice.index + k);
-            if let Some(at) = self.pages.get_mut(&key) {
-                at.retain(|&at| at != base + k * PAGE);
-                if at.is_empty() {
-                    self.pages.remove(&key);
+        } else {
+            for k in 0..len / PAGE {
+                let key = (section, slice.index + k);
+                if let Some(at) = self.pages.get_mut(&key) {
+                    at.retain(|&at| at != base + k * PAGE);
+                    if at.is_empty() {
+                        self.pages.remove(&key);
+                    }
                 }
             }
         }
+        if victory_gpu::ram_structural() {
+            self.park(slice, len / PAGE, std::time::Instant::now());
+        }
+    }
+
+    /// Whether a view of the title's (mapped, or in the books alone) shows
+    /// page `index` of the section at `section` (its `Arc`'s address).
+    fn shows(&self, section: usize, index: usize) -> bool {
+        self.pages.contains_key(&(section, index))
+            || self.long.iter().any(|&(_, len, of, first)| of == section && (first..first + len / PAGE).contains(&index))
+    }
+
+    /// The pages `[slice.index, + n)` no view shows any more: noted parked
+    /// as runs ([`parked_pass`]).
+    fn park(&self, slice: &Slice, n: usize, now: std::time::Instant) {
+        let section = Arc::as_ptr(&slice.section) as usize;
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for index in slice.index..slice.index + n {
+            if self.shows(section, index) {
+                continue;
+            }
+            match runs.last_mut() {
+                Some((first, count)) if *first + *count == index => *count += 1,
+                _ => runs.push((index, 1)),
+            }
+        }
+        if runs.is_empty() {
+            return;
+        }
+        let pages: usize = runs.iter().map(|r| r.1).sum();
+        victory_gpu::ram_parked(victory_gpu::RamParked::Noted, pages as u64);
+        let mut parked = PARKED.lock().unwrap_or_else(|e| e.into_inner());
+        parked.extend(runs.into_iter().map(|(first, count)| (Arc::downgrade(&slice.section), first, count, now)));
     }
 
     /// Where the title sees the page at `slice`: addresses and bytes.
@@ -1044,10 +1301,10 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
     let (mut within, mut done) = (offset % PAGE, 0);
     for (slice, n) in &runs {
         let k = (n * PAGE - within).min(data.len() - done);
-        if let Some(at) = slice.section.window(slice.index, *n) {
-            // SAFETY: committed bytes of the section's view, which `runs`
-            // holds; the title's other uses of them race as on the console.
-            unsafe { std::ptr::copy_nonoverlapping(data[done..].as_ptr(), (at + within) as *mut u8, k) };
+        if let Some(span) = slice.section.window(slice.index, *n) {
+            // SAFETY: committed bytes of a view of ours, which `span` (and
+            // `runs`) holds; the title's other uses of them race as on the console.
+            unsafe { std::ptr::copy_nonoverlapping(data[done..].as_ptr(), (span.at + within) as *mut u8, k) };
         } else {
             let Some(mut view) = View::map(slice, *n) else {
                 return false;
@@ -1070,7 +1327,7 @@ pub(crate) struct PageWindow {
 
 enum Window {
     /// In the section's own view, which the section holds.
-    Kept(usize, #[expect(dead_code, reason = "held for the view")] Arc<Section>),
+    Kept(Span, #[expect(dead_code, reason = "held for the view")] Arc<Section>),
     Own(View),
 }
 
@@ -1081,7 +1338,7 @@ impl PageWindow {
             // SAFETY: committed bytes of the section's view, ours alone as
             // far as the runtime goes (other views alias them, as the
             // console's do).
-            Window::Kept(at, _) => unsafe { std::slice::from_raw_parts_mut((*at + within) as *mut u8, len) },
+            Window::Kept(span, _) => unsafe { std::slice::from_raw_parts_mut((span.at + within) as *mut u8, len) },
             Window::Own(view) => &mut view.bytes()[within..within + len],
         }
     }
@@ -1098,7 +1355,7 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
         return None;
     };
     let view = match slice.section.window(slice.index, *n) {
-        Some(at) => Window::Kept(at, slice.section.clone()),
+        Some(span) => Window::Kept(span, slice.section.clone()),
         None => Window::Own(View::map(slice, *n)?),
     };
     Some(PageWindow {
@@ -2457,7 +2714,26 @@ fn use_soft_views() {
 /// what they show. Written with [`PHYSICAL`] held (after it); read without
 /// it, so that the many questions and reads of the GPU side about title
 /// memory cost no wait behind a mapping call.
-static LAZY: LazyLock<RwLock<BTreeMap<usize, (usize, Slice)>>> = LazyLock::new(Default::default);
+/// Views in our books alone: address, bytes, the pages, and where our own
+/// view of the section shows them ([`Section::window`]): held while the
+/// title's view lives, so its pages stay mapped (and in memory) as the
+/// title's own view would keep them, and reads need no lookup.
+/// With the last time our side read through it ([`soft_read`], ms of
+/// [`since_start`]; [`LET_GONE`] set once [`parked_pass`] let its pages go).
+static LAZY: LazyLock<RwLock<BTreeMap<usize, SoftView>>> = LazyLock::new(Default::default);
+
+/// A view in our books alone: bytes, pages, our view's address of them,
+/// last read.
+type SoftView = (usize, Slice, Span, Arc<AtomicU64>);
+
+/// Set in a soft view's last-read stamp once its pages were let go.
+const LET_GONE: u64 = 1 << 63;
+
+/// Milliseconds since the first call.
+fn since_start() -> u64 {
+    static START: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
+    START.elapsed().as_millis() as u64
+}
 
 /// How many views [`LAZY`] holds: none, and nothing is asked of it.
 static LAZY_N: AtomicUsize = AtomicUsize::new(0);
@@ -2594,7 +2870,7 @@ fn unlazy(at: usize) -> bool {
         return false;
     }
     let gone = LAZY.write().unwrap_or_else(|e| e.into_inner()).remove(&at);
-    if let Some((size, _)) = &gone {
+    if let Some((size, ..)) = &gone {
         lazy_at(at, *size, false);
         LAZY_N.fetch_sub(1, Ordering::AcqRel);
     }
@@ -2614,9 +2890,9 @@ fn map_lazy(physical: &mut Physical, base: usize, len: usize, slice: Slice, who:
     // and a page nothing has written yet would fault there. Through the
     // section's view, once a page ([`Section::window`]); without that view
     // (`VICTORY_SECTION_WINDOW=0`) a view of the host's, as before.
-    if slice.section.window(slice.index, len / PAGE).is_none() {
+    let Some(span) = slice.section.window(slice.index, len / PAGE) else {
         return map(physical, base, len, slice);
-    }
+    };
     let own = physical.holes.remove(&base) == Some(len);
     if !own {
         split(base, len);
@@ -2629,9 +2905,10 @@ fn map_lazy(physical: &mut Physical, base: usize, len: usize, slice: Slice, who:
     // host's, take the block for not there, and leave it out of its copies
     // until the next mapping there.
     lazy_at(base, len, true);
-    match LAZY.write().unwrap_or_else(|e| e.into_inner()).insert(base, (len, slice.clone())) {
+    let stamp = Arc::new(AtomicU64::new(since_start()));
+    match LAZY.write().unwrap_or_else(|e| e.into_inner()).insert(base, (len, slice.clone(), span, stamp)) {
         // (None was there: `unmap` took it out. Counted right all the same.)
-        Some((before, _)) => lazy_at(base, before, false),
+        Some((before, ..)) => lazy_at(base, before, false),
         None => {
             LAZY_N.fetch_add(1, Ordering::AcqRel);
         }
@@ -2668,26 +2945,29 @@ fn soft_read(at: usize, to: *mut u8, len: usize) -> (bool, usize) {
     let found = {
         let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
         match lazy.range(..=at).next_back().filter(|(base, view)| at < **base + view.0) {
-            Some((&base, (size, slice))) => Ok((base, *size, slice.clone())),
+            Some((&base, (size, slice, span, stamp))) => {
+                // Read now: not idle ([`parked_pass`]); pages let go come back.
+                if stamp.swap(since_start(), Ordering::Relaxed) & LET_GONE != 0 {
+                    victory_gpu::ram_parked(victory_gpu::RamParked::CameBack, (*size / PAGE) as u64);
+                }
+                Ok((base, *size, slice.clone(), *span))
+            }
             None => Err(lazy.range(at..).next().map_or(len, |(&next, _)| (next - at).min(len))),
         }
     };
-    let (base, size, slice) = match found {
+    let (base, size, _slice, span) = match found {
         Ok(view) => view,
         Err(n) => return (false, n),
     };
     let n = (base + size - at).min(len);
-    let (first, within) = ((at - base) / PAGE, (at - base) % PAGE);
-    // Committed, as the view would be when mapped: a page nothing wrote
-    // reads as zeros, as it would there. (The section is held: its view
-    // stands while the bytes are copied, whatever the title unmaps.)
-    let Some(window) = slice.section.window(slice.index + first, (within + n).div_ceil(PAGE)) else {
-        materialize_for(at, n, Touch::Asked);
-        return (false, n);
-    };
-    // SAFETY: `n` committed bytes of the section's view; the caller's `to`
-    // holds as many. The title's writes to the pages race as on the console.
-    unsafe { std::ptr::copy_nonoverlapping((window + within) as *const u8, to, n) };
+    // Committed when the view was noted ([`map_lazy`]): a page nothing
+    // wrote reads as zeros, as it would there. (The span and the slice are
+    // held: our view stands while the bytes are copied, whatever the title
+    // unmaps.)
+    // SAFETY: `n` committed bytes of our view of the pages; the caller's
+    // `to` holds as many. The title's writes to the pages race as on the
+    // console.
+    unsafe { std::ptr::copy_nonoverlapping((span.at + (at - base)) as *const u8, to, n) };
     count(Soft::Reads, 1);
     count(Soft::ReadBytes, n as u64);
     (true, n)
@@ -2775,7 +3055,7 @@ fn materialize_for(at: usize, len: usize, touch: Touch) -> bool {
         return false;
     }
     let end = at.saturating_add(len.max(1));
-    let overlapping = |lazy: &BTreeMap<usize, (usize, Slice)>| -> Vec<usize> {
+    let overlapping = |lazy: &BTreeMap<usize, SoftView>| -> Vec<usize> {
         lazy.range(..end).rev().take_while(|&(&base, view)| base + view.0 > at).map(|(&base, _)| base).collect()
     };
     {
@@ -3013,6 +3293,26 @@ mod tests {
         let process = unsafe { GetCurrentProcess() };
         assert_eq!(XMemVirtualQuery(process, address, &mut info), 1);
         info
+    }
+
+    #[test]
+    fn a_watched_alloc_block_is_watched_and_freed_by_its_address() {
+        let p = XMemVirtualAlloc(std::ptr::null_mut(), 2 * MIB, MEM_RESERVE | MEM_COMMIT, GRAPHICS, PAGE_READWRITE);
+        assert!(!p.is_null());
+        WATCHED_ALLOCS.lock().unwrap().insert(p as usize);
+        // SAFETY: committed memory of ours.
+        unsafe { p.cast::<u8>().add(5 * 4096).write(1) };
+        let (mut found, mut count, mut granularity) = ([0usize; 4], 4, 0);
+        // SAFETY: room for `count` addresses.
+        let watched = unsafe {
+            windows_sys::Win32::System::Memory::GetWriteWatch(0, p, 2 * MIB, found.as_mut_ptr().cast(), &mut count, &mut granularity)
+        };
+        assert_eq!((watched, count, found[0]), (0, 1, p as usize + 5 * 4096));
+        XMemFreeDefault(p, 0);
+        assert!(!WATCHED_ALLOCS.lock().unwrap().contains(&(p as usize)));
+        assert_eq!(query(p).flags, 0, "released");
+        // Small blocks and big alignments stay in the host heap.
+        assert!(!watched_alloc(4096, 0));
     }
 
     #[test]
@@ -4032,5 +4332,123 @@ mod tests {
         assert!(page_window(&[a[0], b[0]], 0, PAGE).is_some());
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+}
+
+#[cfg(test)]
+mod section_view_tests {
+    use super::*;
+
+    /// A reserved section of `pages` 64 KiB pages, as the title's are.
+    fn section(pages: usize) -> Section {
+        let bytes = (pages * PAGE) as u64;
+        // SAFETY: plain section creation.
+        let handle = unsafe {
+            CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE | SEC_RESERVE, (bytes >> 32) as u32, bytes as u32, std::ptr::null())
+        };
+        assert!(!handle.is_null());
+        Section {
+            handle,
+            pages,
+            window: std::sync::OnceLock::new(),
+            committed: (0..pages.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            whole: false,
+        }
+    }
+
+    /// With `VICTORY_RAM=2` our view of a section lies above every address
+    /// the title can be given; bytes written through it are the section's.
+    #[test]
+    fn our_view_lies_above_the_title() {
+        let s = section(4);
+        let a = s.window_as(1, 2, true).expect("a window");
+        let base = *s.window.get().expect("the whole view");
+        assert!(base >= ABOVE_TITLE, "{base:#x}");
+        assert_eq!(a.at, base + PAGE);
+        // SAFETY: two committed pages of our view.
+        unsafe { std::ptr::write_bytes(a.at as *mut u8, 0x5a, 2 * PAGE) };
+        let b = s.window_as(2, 1, true).expect("the same view");
+        // SAFETY: a committed page of our view.
+        assert_eq!(unsafe { *(b.at as *const u8) }, 0x5a);
+    }
+
+    /// Without it the whole section is mapped where the system likes, as
+    /// before.
+    #[test]
+    fn the_whole_view_as_before() {
+        let s = section(4);
+        let a = s.window_as(1, 2, false).expect("a window");
+        let base = *s.window.get().expect("the whole view");
+        assert_eq!(a.at, base + PAGE);
+    }
+
+    /// Pages a view stops showing are parked only where no other view
+    /// shows them; a long view counts.
+    #[test]
+    fn pages_park_only_when_no_view_shows_them() {
+        let section = Arc::new(section(200));
+        let key = Arc::as_ptr(&section) as usize;
+        let slice = |index| Slice { section: section.clone(), index };
+        let mut shown = Shown::default();
+        shown.note(0x10_0000_0000, 2 * PAGE, &slice(3));
+        shown.note(0x20_0000_0000, PAGE, &slice(4));
+        shown.note(0x30_0000_0000, 100 * PAGE, &slice(100));
+        assert!(shown.shows(key, 4) && shown.shows(key, 150) && !shown.shows(key, 5));
+        let now = std::time::Instant::now();
+        let before = PARKED.lock().unwrap().iter().filter(|e| e.0.as_ptr() as usize == key).count();
+        shown.forget(0x10_0000_0000, 2 * PAGE, &slice(3));
+        shown.park(&slice(3), 2, now);
+        let parked: Vec<(usize, usize)> =
+            PARKED.lock().unwrap().iter().filter(|e| e.0.as_ptr() as usize == key).map(|e| (e.1, e.2)).collect();
+        // Page 3 parked (by forget and by the call above), page 4 still shown.
+        assert!(parked.len() > before && parked.iter().all(|&(first, n)| (first, n) == (3, 1)), "{parked:?}");
+        PARKED.lock().unwrap().retain(|e| e.0.as_ptr() as usize != key);
+    }
+
+    /// Views in the books alone unread for long let their pages go (their
+    /// stamp says so, the bytes stay); one read lately keeps them.
+    #[test]
+    fn idle_soft_views_let_go() {
+        let section = Arc::new(section(4));
+        let span = section.window_as(0, 4, true).expect("a window");
+        // SAFETY: four committed pages of our view.
+        unsafe { std::ptr::write_bytes(span.at as *mut u8, 0x31, 4 * PAGE) };
+        // Addresses no title view has: only this test uses them.
+        let (idle, busy) = (0x7e00_0000_0000usize, 0x7e00_1000_0000usize);
+        let old = Arc::new(AtomicU64::new(1_000));
+        let new = Arc::new(AtomicU64::new(30_000));
+        {
+            let mut lazy = LAZY.write().unwrap();
+            lazy.insert(idle, (2 * PAGE, Slice { section: section.clone(), index: 0 }, span, old.clone()));
+            lazy.insert(busy, (2 * PAGE, Slice { section: section.clone(), index: 2 }, Span { at: span.at + 2 * PAGE }, new.clone()));
+        }
+        let pages = soft_views_out(31_000, 10_000);
+        LAZY.write().unwrap().retain(|&at, _| at != idle && at != busy);
+        assert!(pages >= 2, "{pages}");
+        assert_ne!(old.load(Ordering::Relaxed) & LET_GONE, 0);
+        assert_eq!(new.load(Ordering::Relaxed) & LET_GONE, 0, "read lately: kept");
+        // SAFETY: committed pages of our view.
+        assert_eq!(unsafe { *((span.at + PAGE + 9) as *const u8) }, 0x31, "the bytes stay");
+    }
+
+    /// The pass lets go of parked pages still unshown once they waited,
+    /// takes them out of the working set and keeps their bytes; a page
+    /// shown again counts as come back.
+    #[test]
+    fn the_parked_pass_lets_go_and_keeps_the_bytes() {
+        let section = Arc::new(section(4));
+        let a = section.window_as(0, 4, true).expect("a window");
+        // SAFETY: four committed pages of our view.
+        unsafe { std::ptr::write_bytes(a.at as *mut u8, 0x77, 4 * PAGE) };
+        let key = Arc::as_ptr(&section) as usize;
+        let long_ago = std::time::Instant::now() - PARKED_AFTER - std::time::Duration::from_secs(1);
+        PARKED.lock().unwrap().push((Arc::downgrade(&section), 1, 2, long_ago));
+        parked_pass();
+        assert!(LET_GO.lock().unwrap().contains(&(key, 1)) && LET_GO.lock().unwrap().contains(&(key, 2)));
+        assert!(!LET_GO.lock().unwrap().contains(&(key, 0)));
+        // SAFETY: committed pages of our view.
+        assert_eq!(unsafe { *((a.at + PAGE + 5) as *const u8) }, 0x77, "the bytes stay");
+        came_back(key, 1, 2);
+        assert!(!LET_GO.lock().unwrap().contains(&(key, 1)));
     }
 }

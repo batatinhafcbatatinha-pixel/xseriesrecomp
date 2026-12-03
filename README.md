@@ -46,16 +46,19 @@ More detail: [docs/STRUCTURE.md](docs/STRUCTURE.md) (the tree), [docs/ARCHITECTU
 
 ## Measurements
 
-Last release, one PC (Ryzen 5 3600, 16 GB, RTX 3050 Laptop 8 GB)
+Last release (2026-12-03), one PC (Ryzen 5 3600, 16 GB, RTX 3050 Laptop 8 GB); four runs of one test scene, no
+frame generation, mean of the last 120 s.
 
 | Measure | Value |
 |---|---|
-| Frame time | 110 ms |
+| Frame time | 110 ms (runs: 109.4, 111.7, 108.9, 110.1) |
 | FPS (no frame generation) | 9.1 |
-| CPU use | 72% |
-| GPU use | 97% |
-| RAM (process) | 15.8 GB |
-| VRAM | 6.5 GB |
+| CPU use | 73% |
+| GPU use | 94% |
+| RAM (process) | 14.1 GB |
+| VRAM | 6.8 GB |
+
+Frame time varies about 4 ms from run to run. The card is now the limit (busy ~100 ms a frame).
 
 ## Legal
 

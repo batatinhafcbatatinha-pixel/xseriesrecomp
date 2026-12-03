@@ -1,7 +1,10 @@
 //! Physical memory of the process and of the driver (`VICTORY_RAM`).
 //!
 //! RUNTIME SWITCH `VICTORY_RAM`: unset or `0` leaves every path as before.
-//! `1` turns on `VICTORY_RAM_LAZY` (set to `0` keeps it off). The other parts turn on by their own switch only:
+//! `1` turns on `VICTORY_RAM_LAZY` (set to `0` keeps it off). `2` is `1` and the structural cuts: the title's
+//! physical-page sections are never mapped whole a second time (the HLE
+//! maps the part in use, [`spans`]). The other parts turn on by their own
+//! switch only:
 //! measured alone and together (runs 680-686), none saved a measurable byte
 //! and together they added about 0.5 GB.
 //!
@@ -24,11 +27,17 @@
 //! - `VICTORY_RAM_LAZY` ([`lazy`]): title memory committed on first touch
 //!   (commits of 1 MiB and more): the commit charge of what the title
 //!   never touches goes.
-//! - `VICTORY_RAM_CENSUS` ([`census`], its own switch only: a pass walks the
-//!   whole address space, about a second with 200 000 regions, and frames
-//!   stall behind it, so it is a measuring tool and no part of
-//!   `VICTORY_RAM`): a line every five seconds splitting the private bytes
-//!   by owner (on a thread of its own).
+//! - `VICTORY_RAM_CENSUS` ([`census`], its own switch or
+//!   `VICTORY_MEM_CENSUS=1` only: a pass walks the whole address space,
+//!   about 1.5 s with 200 000 regions, and frames stall behind it, so it is
+//!   a measuring tool and no part of `VICTORY_RAM`): a line every five seconds putting
+//!   every region of the address space in one owner ([`owners`]) with its
+//!   reserved, committed, resident private and resident shared bytes, the
+//!   working set with each section page counted once, the PC's memory, hard
+//!   faults, the card's memory groups ([`sys`]); and a line of peaks.
+//! - `VICTORY_RAM_GIVE` ([`give`], its own switch only): our views of the
+//!   title's sections out of the working set, the heaps' free memory given
+//!   back, every 30 s while the PC is short of memory (a trim).
 //! - `VICTORY_RAM_TRIM`: the trims that already existed behind their own
 //!   switches: empty staging blocks (`VICTORY_STAGING_TRIM`), the pool of
 //!   reset lists and their scratch (`VICTORY_LIST_POOL_BOUND`), old command
@@ -40,8 +49,12 @@
 //! back ([`tick`]).
 
 pub(crate) mod census;
+pub(crate) mod give;
 pub(crate) mod idle;
 pub(crate) mod lazy;
+pub(crate) mod owners;
+pub(crate) mod parked;
+pub(crate) mod sys;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -53,8 +66,33 @@ fn switch(name: &str) -> Option<bool> {
 
 /// `VICTORY_RAM`: whether the safe set is on.
 pub(crate) fn on() -> bool {
+    level() >= 1
+}
+
+/// `VICTORY_RAM`'s level: 0 unset or `0`, 2 for `2` and up, else 1.
+pub(crate) fn level() -> u8 {
+    static LEVEL: OnceLock<u8> = OnceLock::new();
+    *LEVEL.get_or_init(|| level_of(std::env::var_os("VICTORY_RAM").as_deref().and_then(|v| v.to_str())))
+}
+
+/// A value's level (pure, tested).
+fn level_of(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        None | Some("" | "0") => 0,
+        Some(v) => v.parse::<u8>().map_or(1, |n| n.clamp(1, 2)),
+    }
+}
+
+/// `VICTORY_RAM_GIVE` ([`give`]): its own variable only (a working-set
+/// trim, not a structural cut: `VICTORY_RAM=2` leaves it off).
+pub(crate) fn give_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| switch("VICTORY_RAM").unwrap_or(false))
+    alone("VICTORY_RAM_GIVE", &ON)
+}
+
+/// `VICTORY_RAM=2`: the structural cuts ([`parked`], the snapshot pool's decay).
+pub(crate) fn structural() -> bool {
+    level() >= 2
 }
 
 /// A part's switch: its own variable if set, else [`on`].
@@ -83,11 +121,13 @@ pub(crate) fn lazy_on() -> bool {
 }
 
 /// `VICTORY_RAM_CENSUS` ([`census`]): the private bytes by owner. Its own
-/// variable only, never by `VICTORY_RAM` alone (each pass holds frames back
-/// for its whole walk).
+/// variable, or `VICTORY_MEM_CENSUS=1`; never by `VICTORY_RAM` alone (each
+/// pass holds frames back for its whole walk).
 pub(crate) fn census_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    alone("VICTORY_RAM_CENSUS", &ON)
+    *ON.get_or_init(|| {
+        switch("VICTORY_RAM_CENSUS").unwrap_or_else(|| std::env::var_os("VICTORY_MEM_CENSUS").is_some_and(|v| v == "1"))
+    })
 }
 
 /// `VICTORY_RAM_IDLE`: idle CPU sides are decommitted and rebuilt on demand.
@@ -210,6 +250,7 @@ fn private_bytes() -> u64 {
 /// Every five seconds, from the sweep, with any part on: the line.
 #[cfg(windows)]
 pub(crate) fn tick() {
+    sys::warn_commit_once();
     census::start();
     if !(windows_on() || idle_on() || trim_on()) {
         return;
@@ -269,6 +310,17 @@ mod tests {
         assert!(text.contains("rebuilt on demand 3 sides 3 MB in 1.5 ms"), "{text}");
         assert!(text.contains("process private 1000 MB (-200 since the first line), PC memory shared with the card 50 MB (+10)"), "{text}");
         assert!(text.contains("of 30 copies in the card's memory, CPU sides kept: 1 used lately, 2 busy, 3 with ranges"), "{text}");
+    }
+
+    #[test]
+    fn levels_read_from_the_value() {
+        assert_eq!(level_of(None), 0);
+        assert_eq!(level_of(Some("0")), 0);
+        assert_eq!(level_of(Some("")), 0);
+        assert_eq!(level_of(Some("1")), 1);
+        assert_eq!(level_of(Some("2")), 2);
+        assert_eq!(level_of(Some("7")), 2);
+        assert_eq!(level_of(Some("yes")), 1);
     }
 
     #[test]

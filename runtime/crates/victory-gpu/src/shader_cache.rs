@@ -107,6 +107,13 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
             bytes.push(0);
         }
+        // And whether compute programs drop the old values a proof shows nothing reads
+        // (`VICTORY_SHADER_PROVEN=1`): only while it is on, as above.
+        if victory_shader::emit::proven::on() {
+            tracing::info!("VICTORY_SHADER_PROVEN=1: compute programs keep no old value in the vector writes proven unread outside their lanes");
+            bytes.extend_from_slice(b"VICTORY_SHADER_PROVEN=1");
+            bytes.push(0);
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         bytes

@@ -8,22 +8,26 @@
 use std::collections::HashMap;
 
 pub mod census;
+mod memopt;
 pub mod opt;
+pub mod pipe;
 mod retype;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) struct Ty(u32);
+pub struct Ty(u32);
 
 /// What the lowering made an instruction for, where it says so (counted by
 /// [`census`], nothing else reads it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Tag {
+pub enum Tag {
     /// The select that keeps a register's old value in lanes a guard masks.
     Guard,
     /// An index clamp the translation adds (the console has none).
     Clamp,
     /// The iteration counter and limit test the translation adds to a loop.
     Counter,
+    /// A read of the page directory of title memory by address (`shader.rs` `SLOT_MEMORY`).
+    Directory,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -42,7 +46,7 @@ enum TypeDef {
 /// A value: a global variable, a function, a module constant, or an
 /// instruction result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) enum V {
+pub enum V {
     Global(u32),
     Func(u32),
     Const(u32),
@@ -70,7 +74,7 @@ enum Const {
 
 /// LLVM binary opcodes (the same codes serve the float forms).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Bin {
+pub enum Bin {
     Add = 0,
     Sub = 1,
     Mul = 2,
@@ -87,7 +91,7 @@ pub(crate) enum Bin {
 
 /// `atomicrmw` operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Rmw {
+pub enum Rmw {
     Xchg = 0,
     Add = 1,
     Sub = 2,
@@ -101,7 +105,7 @@ pub(crate) enum Rmw {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Cast {
+pub enum Cast {
     Trunc = 0,
     ZExt = 1,
     SExt = 2,
@@ -113,7 +117,7 @@ pub(crate) enum Cast {
 }
 
 /// Compare predicates: floats 0-15, integers 32-41.
-pub(crate) mod pred {
+pub mod pred {
     pub const FALSE: u8 = 0;
     pub const OEQ: u8 = 1;
     pub const OGT: u8 = 2;
@@ -172,7 +176,7 @@ struct Inst {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum Term {
+pub enum Term {
     Br(usize),
     CondBr(V, usize, usize),
     Ret,
@@ -187,7 +191,7 @@ struct Block {
 
 /// Function attributes of a `dx.op` declaration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Attr {
+pub enum Attr {
     ReadNone = 1,
     NoUnwind = 2,
     ReadOnly = 3,
@@ -204,7 +208,7 @@ struct Func {
 
 /// A metadata node operand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Md(u32);
+pub struct Md(u32);
 
 enum MdDef {
     Str(String),
@@ -213,7 +217,7 @@ enum MdDef {
 }
 
 #[derive(Default)]
-pub(crate) struct Module {
+pub struct Module {
     types: Vec<TypeDef>,
     type_ids: HashMap<TypeDef, u32>,
     consts: Vec<(Ty, Const)>,
@@ -232,6 +236,11 @@ pub(crate) struct Module {
 }
 
 impl Module {
+    /// The blocks `block`'s terminator goes to (none before it is terminated).
+    pub fn successors_of(&self, block: usize) -> Vec<usize> {
+        successors(self.blocks[block].term).to_vec()
+    }
+
     fn ty(&mut self, def: TypeDef) -> Ty {
         if let Some(&t) = self.type_ids.get(&def) {
             return Ty(t);
@@ -633,6 +642,46 @@ impl Module {
     }
     pub fn terminate(&mut self, block: usize, t: Term) {
         self.blocks[block].term = Some(t);
+    }
+
+    /// The terminated `block` ends in a new block instead, which takes its terminator (and its
+    /// place in the joins it leads to); `block` is left without one. Returns the new block.
+    pub fn split_tail(&mut self, block: usize) -> usize {
+        let tail = self.new_block();
+        let term = self.blocks[block].term.take();
+        self.blocks[tail].term = term;
+        let mut succ = successors(term).to_vec();
+        succ.sort_unstable();
+        succ.dedup();
+        for s in succ {
+            for n in 0..self.blocks[s].phis.len() {
+                let i = self.blocks[s].phis[n] as usize;
+                if let Op::Phi(incoming) = &mut self.insts[i].op {
+                    for (_, from) in incoming.iter_mut() {
+                        if *from == block {
+                            *from = tail;
+                        }
+                    }
+                }
+            }
+        }
+        tail
+    }
+
+    /// Whether `block` ends the function.
+    pub fn returns(&self, block: usize) -> bool {
+        matches!(self.blocks[block].term, Some(Term::Ret))
+    }
+
+    /// The blocks that branch to each block, as the terminators so far say.
+    pub fn predecessors(&self) -> Vec<Vec<usize>> {
+        let mut preds = vec![Vec::new(); self.blocks.len()];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &s in successors(blk.term).iter() {
+                preds[s].push(b);
+            }
+        }
+        preds
     }
 
     pub fn md_str(&mut self, s: &str) -> Md {

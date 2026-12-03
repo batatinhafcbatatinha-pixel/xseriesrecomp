@@ -85,8 +85,9 @@ How to read the tables:
 | `VICTORY_FILL_WAIT` | on | `0`: fills of upload memory never wait for earlier flights (bytes from before are used). **ours** | `gpu/host.rs` `never` |
 | `VICTORY_COMMITTED_QUERY` | off | Ask the system whether memory is committed by a walk instead of by page. | `gpu/texture.rs` `by_query` |
 | `VICTORY_MAPPED_BY_PAGE` | off | Count mapped bytes by page without the walk. | `gpu/texture.rs` `mapped_bytes` |
-| `VICTORY_ADAPTIVE` | off | 1: title memory is classed by what it does (hot, cold, read-only after load, card-owned); quiet blocks are guarded once and left out of the write-watch askings, and each copy keeps a change counter per 64 KiB block so a refresh over unchanged blocks walks nothing (one test scene: memory checked per frame 3 GB -> 0.44 GB, CPU prep −15%). 2: also opens runs of view blocks written every frame together (no gain measured). Line "adaptive per frame" every 5 s. | `victory-gpu/src/adapt.rs`, `shadow.rs`, `watch.rs` |
-| `VICTORY_RAM` | off | 1: title memory commits of 1 MiB or more are only reserved and committed 64 KiB at a time on first touch (one test scene: process private bytes −1.35 GB, frame and picture unchanged). `VICTORY_RAM_LAZY=0` turns the lazy commit off. `VICTORY_RAM_CENSUS=1` (its own switch only, a measuring tool: each pass walks the address space for about a second and frames stall behind it) prints a line every 5 s splitting private bytes by owner. `VICTORY_RAM_WINDOWS`, `_IDLE`, `_TRIM`: measured with no gain, separate switches. | `victory-gpu/src/ram/`, `victory-hle/src/modules/xmem.rs` |
+| `VICTORY_ADAPTIVE` | 1 on `development`, off on `main` | 1: title memory is classed by what it does (hot, cold, read-only after load, card-owned); quiet blocks are guarded once and left out of the write-watch askings, and each copy keeps a change counter per 64 KiB block so a refresh over unchanged blocks walks nothing (one test scene: memory checked per frame 3 GB -> 0.44 GB, CPU prep −15%). 2: also opens runs of view blocks written every frame together (no gain measured). Line "adaptive per frame" every 5 s. | `victory-gpu/src/adapt.rs`, `shadow.rs`, `watch.rs` |
+| `VICTORY_ALIAS_VIEW` | 1 on `development`, off on `main` | 1: a placed texture view that shares memory with another in a castable format is read through that one, with no host copy (one test scene: frame −6% in four of five pairs, memory unchanged). | `victory-gpu/src/resource.rs`, `descriptor/host.rs`, `draw.rs` |
+| `VICTORY_RAM` | 1 on `development`, off on `main` | 1: title memory commits of 1 MiB or more are only reserved and committed 64 KiB at a time on first touch (one test scene: process private bytes −1.35 GB, frame and picture unchanged). `VICTORY_RAM_LAZY=0` turns the lazy commit off. `VICTORY_RAM_CENSUS=1` (its own switch only, a measuring tool: each pass walks the address space for about a second and frames stall behind it) prints a line every 5 s splitting private bytes by owner. `VICTORY_RAM_WINDOWS`, `_IDLE`, `_TRIM`: measured with no gain, separate switches. | `victory-gpu/src/ram/`, `victory-hle/src/modules/xmem.rs` |
 
 ## Copy-back of shader writes, flights, queues
 
@@ -674,3 +675,80 @@ The local picture and performance effect requires a leader-run comparison.
 | `VICTORY_PORT_DESCRIPTORS_CHECK` | 16 | Pages the fallback looks at per frame; `0` does not ask the write watch at all. Read only when the port is on. | `gpu/port_descriptors.rs` `check_budget` |
 | `VICTORY_PRESET_PROBE` | off | `1`: log one line per distinct small package-file read (up to 2000), with the raw and output byte heads and whether two four-byte values occur in the output. Read once. | `hle/modules/dstorage.rs` `preset_probe` |
 | `VICTORY_FRAME_STALL` | off | Positive milliseconds without a new frame: warn at most twice with the frame number, time stood, the host queue's signalled and reached fence values, held locks and removal context, then have cdb write every thread's stack to `VICTORY_STALL_STACKS_DIR` (`victory-frame-stall-<n>.txt`). `VICTORY_STALL_CDB` chooses the debugger; both default to the temporary folder and the Windows SDK's `cdb.exe`. | `gpu/host.rs` `frame_stall_watch` |
+
+## Switches added from 2026-12-01 to 2026-12-02
+
+All off by default; the paths of before are kept bit for bit while they are off.
+
+| Name | Default | What it does | Read in |
+|---|---|---|---|
+| `VICTORY_READ_STATS` | off | `1`: a line every 10 s with the title's `ReadFile` calls (how many, how many overlapped, bytes, time inside the calls, sizes), and the flags of the files it opens. | `hle/modules/files.rs` |
+| `VICTORY_FILE_BUFFERED` | off | `1`: read-only opens drop `FILE_FLAG_NO_BUFFERING`, so the title's many small reads come from the system's file cache (loading: ~1.05 -> ~0.05 ms a read; measured ~120 s less to the first scene). | `hle/modules/files.rs` |
+| `VICTORY_READ_AHEAD` | 0 (at most 64) | MiB read ahead into the system's file cache after each title read. | `hle/modules/files.rs` |
+| `VICTORY_INPUT_TRACE` | off | `1`: a line whenever a host XInput slot answers differently (connected, buttons, left stick). | `hle/modules/gameinput.rs` |
+| `VICTORY_FRAME_TIMES` | none | A file path: one line per presented frame with its time and the submission totals. | `gpu/frametimes.rs` |
+| `VICTORY_COHERENCE_CHECK` | 0 | `N`: every N frames, compares a sample of the host copies of title memory with title memory where the runtime decided nothing changed; only differences seen twice are reported (`coherence check: ...` line). | `gpu/coherence.rs` |
+| `VICTORY_GPU_WORK` | 0 | `1`: one line per frame-rate line with the card's work by kind (the title's dispatches and indirect executions, the layer's own dispatches by site, barriers by kind). `2`: also moves a texture a list only reads to both read states at once instead of a transition per change of reader. | `gpu/work.rs` |
+| `VICTORY_ADAPTIVE_TIMING` | off (on in diag) | `1`: the adaptive copy policy's counters and clocks in a release build. | `gpu/adapt.rs` |
+| `VICTORY_MEM_CENSUS` | off | `1`: the memory census by owner (its own switch, no longer part of `VICTORY_RAM`). | `core/memory_census.rs` |
+| `VICTORY_RAM_GIVE` | off | `1`: from the census thread, pages only our views of the title's sections hold are given back to the system (`VirtualUnlock`); not part of `VICTORY_RAM=2`. | `gpu/ram/give.rs` |
+| `VICTORY_RAM_GIVE_S` | 30 (5..3600) | Seconds between those passes. | `gpu/ram/give.rs` |
+| `VICTORY_RAM_COMMIT_NEED_MB` | 17000 | Once at start: warns when the PC's commit left is below this (allocations may fail while loading). | `gpu/ram/sys.rs` `warn_commit_once` |
+| `VICTORY_GPU_MEM` | off | **translation** `1`: title memory reads in shaders take the card-side forms (page-directory reads with an extra page, repeated reads reused); `victory-gpu` ranks the card windows by binds. | `shader/emit/mod.rs` `gpu_mem` |
+| `VICTORY_SHADER_CONST_FLOAT` | off | **translation** `1`: max/min against constants and medians between ordered constants skip the code that orders -0 and +0 where it cannot change the result (same bits). | `shader/emit/mod.rs` `const_float` |
+| `VICTORY_SHADER_PIPE` | off | **translation** `1`: the IR passes (chains, hoisting, float joins, dead code); every form exact. | `shader/ir/opt.rs` |
+| `VICTORY_WAVE_EXCHANGE` | off | **translation** `1`: exchanges between the two halves of a 64-lane wave in the shorter form (`lower::Lower::exchange_halves`); the same values. | `shader/emit/mod.rs` |
+| `VICTORY_WAVE_FORM` | off | **translation** `1`: a program's lowering is chosen by what it needs of the 64-lane wave, not by what it was compiled for. | `shader/emit/wave_form.rs` |
+| `VICTORY_SHADER_PROVEN` | off | **translation** `1`: forms proven equal by the `victory-xlat` prototype. Measured on the card by replay (2026-12-02): no gain. | `shader/emit/proven.rs` |
+
+The title's `QueryPerformanceCounter` is served by the runtime (`hle/modules/clock.rs`, `gpu/title_clock.rs`): the
+host's counter, except while the frame recorder holds the title (`VICTORY_RECORD`), when it runs 100 times slower so
+the title's 30 s watchdog does not end the process during a capture.
+
+Test-only (shader corpus tests in `shader/emit/corpus_tests.rs`, `bitcode/census.rs`, `victory-xlat/tests`):
+`VICTORY_CORPUS_DUMP`, `VICTORY_CORPUS_FILES`, `VICTORY_CORPUS_LIMIT`, `VICTORY_CORPUS_ONE`, `VICTORY_CORPUS_PAUSE`,
+`VICTORY_CORPUS_TOP`, `VICTORY_CORPUS_WAVE`, `VICTORY_CHAIN_TRACE`, `VICTORY_XLAT_GPU`, and `VICTORY_BANNED_WORDS`
+(`tools/validate` tests: a local file of words the route files must not contain).
+
+## Switches added on 2026-12-02 (evening)
+
+| Name | Default | What it does | Read in |
+|---|---|---|---|
+| `VICTORY_UNWATCHED_DIFF` | off; **on in the defaults profile** | A card copy of title memory nobody tells us about (no write watch, no guards: big host-heap blocks of the title's default allocator) is compared 4 KiB at a time with its CPU side at each refresh, and only differing pages are taken and sent up, instead of all of it. Measured: -4 ms a frame (4 runs), 40 -> 18 MB a frame up the bus, picture unchanged. | `gpu/shadow.rs` `unwatched_diff`, `copy_differing` |
+| `VICTORY_LAND_ECHO_CARD` | off | Pages a landing put into a copy with no CPU side are hashed (128 bits, of the fetched bytes) and not sent up again while unchanged. No measurable effect. | `gpu/shadow.rs` `land_echo_card` |
+| `VICTORY_GUARD_BATCH_OPEN` | off | With `VICTORY_GUARD_BATCH=1`: the batched guard asking also takes view ranges whose first block is open. No measurable effect. | `gpu/watch.rs` `guard_batch_open` |
+| `VICTORY_ASK_MERGE` | 0 | Blocks: kernel write-watch askings of hot runs this close are one call. Measured at 800 and 64: fewer calls, same time (the time was a few askings waiting on the address-space lock, not the calls or the pages; see below). | `gpu/adapt.rs` `merge_gap` |
+| `VICTORY_ASK_PARALLEL` | off | A flush's kernel askings run on the kept helper threads, answers joined in order. No measurable effect. | `gpu/adapt.rs` `parallel` |
+| `VICTORY_AHEAD_GAP_KB` | 8192 | KiB: the gap the submission's and the flush's kernel askings join across. Smaller values measured the same. | `gpu/watch.rs` `ahead_gap` |
+| `VICTORY_STALE_GAP` | 0 | Blocks: stale runs of one refresh this close are one walk. No measurable effect. | `gpu/shadow.rs` `stale_gap` |
+
+Every build now logs "kernel write-watch askings per frame by size" (calls, time, MiB and pages, by the size each
+call covers: `gpu/watch.rs` `KERNEL_ASKS`, written in `gpu/host.rs`).
+| `VICTORY_ALLOC_WATCH` | off | Big blocks of the title's default allocator become write-watched reservations. Measured slower (+30 ms: the CPU then waits for the card on memory both write); keep off. | `hle/modules/xmem.rs` `watched_alloc` |
+| `VICTORY_REPLAY_MASTERS_CARD` | off | Replay only: its restore copies on the card where there is room, as before (they now lie in the PC's memory, which keeps the card's budget to the frame). | `gpu/replay/play.rs` `make_masters` |
+
+`victory replay --compare` now runs a warm-up of each side and turns the order every loop (A B, B A); `--timing
+detailed` also writes `copy-map.csv` and `memory-map.csv` beside the capture (local files: they name the capture's
+resources).
+
+## Switches added on 2026-12-03
+
+| Name | Default | What it does | Read in |
+|---|---|---|---|
+| `VICTORY_LAZY_KNOWN` | **on** (`0` turns it off) | With `VICTORY_RAM_LAZY` (part of `VICTORY_RAM=1`): 64 KiB chunks of lazily committed title memory whose part in a lazy range is committed are remembered in a bitmap, so the commit and the check before every announced write (`watch::writing`, `landing`, `kernel_writing`) stop asking `VirtualQuery` region by region. A chunk is known only when it lies wholly in one lazy range, and only if no range was added or cut since the ranges were read (`GEN`); `reserved` and `cut` clear the bits. Measured: those queries were 27 ms a frame of threads' time and crowded the address-space lock that write-watch askings wait behind; askings over 1 ms went from 5-8 a frame to 0.1, frame 116-119 -> 109-112 ms (two runs). | `gpu/ram/lazy.rs` `known_on`, `Done`, `commit_known` |
+| `VICTORY_UNWATCHED_ONEPASS` | **on** (`0` turns it off) | `Shadow::copy_differing` (`VICTORY_UNWATCHED_DIFF`) compares title memory with the CPU side in place, 32 bytes at a time (`safecopy::changed_wide`), instead of reading it into a buffer first. Not while held pieces are guarded. Measured: the compare of ~40 MB a frame 8.5 -> 5.7-6.6 ms. | `gpu/shadow.rs` `unwatched_one_pass` |
+| `VICTORY_FAULT_WAIT_SPACED` | **on** (`0` turns it off) | A write fault waiting for another thread's opening of its block asks `VirtualQuery` at a few spaced moments instead of every 64 spins. No measurable effect on the frame. | `gpu/watch.rs` `fault_wait_spaced` |
+| `VICTORY_DIRTY_CENSUS` | off | Measurement: the 4 KiB pages the kernel's write watch names written, sorted by what else is known of them (landed by us this frame or the last, named again this frame, named last frame, older) and by MiB of address; one log line a frame-rate line. | `gpu/watch.rs` `dirty_census` |
+
+Fix (always on): `adapt::ask_timed` split one asking into several kernel calls; when a later call failed (a range
+across two reservations), the pages the earlier calls had found, which the kernel had already reset, were dropped
+and never named again. They are now noted written (`watch::orphans_noted`). Test
+`adapt::tests::a_failed_call_keeps_what_the_calls_before_it_reset`.
+
+`XMemFreeDefault` of a 32-bit block (made by `XMemVirtualAlloc`, lazily when big) now forgets its lazy range.
+
+New log lines (every build): "kernel write-watch askings per frame by outcome" (failed / nothing written / written),
+"... by caller" (ahead, flush, rest, writes), "... by duration" (<5, <20, <100 µs, <1 ms, longer), "lazy chunks
+before announced writes per frame", "pages found written by askings that then failed"; the unwatched line now
+gives the compare's time. A diagnostics profile (`VICTORY_PROFILE`) marks rounds in which a write-watch asking has
+waited 0.5 ms or more with phase bit 0x100.

@@ -574,6 +574,7 @@ fn record_clamp_scoped(
             crate::scoped::wait(l, &resources);
             l.ResourceBarrier(&first[1..]);
         } else {
+            crate::work::barriers(&first[skip_first..]);
             l.ResourceBarrier(&first[skip_first..]);
         }
         if records > 0 {
@@ -585,11 +586,13 @@ fn record_clamp_scoped(
             l.SetComputeRootUnorderedAccessView(3, dst_gpu);
             l.SetComputeRootUnorderedAccessView(4, budget);
             l.Dispatch(records.div_ceil(64), 1, 1);
+            crate::work::add(crate::work::C::LayerClamp, 1);
         }
         if wait_after && crate::scoped::on() && let Some(budget) = budget_resource {
             crate::scoped::wait(l, &[dst, budget]);
             l.ResourceBarrier(&second[1..]);
         } else {
+            crate::work::barriers(&second[skip_second..]);
             l.ResourceBarrier(&second[skip_second..]);
         }
     }

@@ -600,6 +600,9 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         }
         let (buffer, data) = host.upload_buffer(BLOCK)?;
         crate::host::name(&buffer, || "staging of textures (a block)".into());
+        // For the memory census (`crate::ram::census`; a block let go and
+        // its addresses reused by another allocation are told apart there).
+        crate::ram::owners::note(data as usize, BLOCK as usize, crate::ram::owners::Owner::Pools);
         Some(Upload(buffer, data))
     })?;
     let owned = StagingPiece(piece);

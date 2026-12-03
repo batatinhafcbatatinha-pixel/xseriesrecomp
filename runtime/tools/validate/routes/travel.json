@@ -1,0 +1,36 @@
+{
+ "name": "travel",
+ "description": "Sustained straight travel with sprint and gentle steering, to cross region boundaries. ~5 min.",
+ "steps": [
+  {
+   "wait": 2
+  },
+  {
+   "repeat": 10,
+   "steps": [
+    {
+     "hold": 20,
+     "ly": 1.0,
+     "buttons": [
+      "sprint"
+     ]
+    },
+    {
+     "sweep": 6,
+     "axis": "lx",
+     "amp": 0.4,
+     "period": 6.0,
+     "ly": 1.0,
+     "buttons": [
+      "sprint"
+     ]
+    },
+    {
+     "hold": 2,
+     "ly": 1.0,
+     "rx": 0.5
+    }
+   ]
+  }
+ ]
+}

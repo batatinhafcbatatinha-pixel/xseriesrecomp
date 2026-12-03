@@ -1,0 +1,38 @@
+{
+ "name": "camera_sweeps",
+ "description": "Fast camera sweeps, horizontal and vertical, standing still then walking. ~60 s.",
+ "steps": [
+  {
+   "wait": 2
+  },
+  {
+   "sweep": 10,
+   "axis": "rx",
+   "amp": 1.0,
+   "period": 1.5
+  },
+  {
+   "sweep": 8,
+   "axis": "ry",
+   "amp": 0.8,
+   "period": 1.2
+  },
+  {
+   "sweep": 8,
+   "axis": "rx",
+   "amp": 1.0,
+   "period": 0.8,
+   "shape": "square"
+  },
+  {
+   "sweep": 15,
+   "axis": "rx",
+   "amp": 1.0,
+   "period": 2.0,
+   "ly": 0.8
+  },
+  {
+   "hold": 2
+  }
+ ]
+}
