@@ -84,6 +84,12 @@ In general terms:
 
 A difference smaller than the spread between two runs of the *same* build is not a result; run the base twice.
 
+**Card clocks on the measuring PC (2026-12-03).** The laptop card used for the tables is locked with
+`nvidia-smi -lgc 300,1900` and `nvidia-smi -lmc 405,5501` for every run (`-rgc`/`-rmc` undo them). The card hung
+(`0x887A0006`) within minutes whenever its memory ran at 6001 MHz under this load (1350-1900 MHz core), never in
+eleven runs at 5501; and the load is latency-bound, so the core above ~1700 MHz changes little. A table number taken
+at other clocks is not comparable. Run-to-run spread of the frame at these clocks: about ±3 ms; RAM ±0.4 GB.
+
 ## The log
 
 Lines come from three places. The **frame log** (`framelog.rs`) prints every five seconds, from counters that are
