@@ -581,7 +581,7 @@ pub struct Player {
 /// What a command of a list is timed as.
 /// A timed command: its query, its kind, the pipeline (or copy target) it
 /// ran, and for a buffer copy its source, destination and bytes.
-type Stamp = (usize, &'static str, u32, Option<(u32, u32, u64)>);
+type Stamp = (usize, &'static str, u32, Option<(u32, u32, u64)>, [u32; 3]);
 
 /// With a stamp of a copy to a texture: this bit and the texture's number
 /// stand for the pipeline's.
@@ -2756,7 +2756,11 @@ impl Player {
                     Cmd::CopyResource { dst, src } => Some((*src, *dst, self.size_of(*src))),
                     _ => None,
                 };
-                stamps.push((**next as usize, category, runs, copy));
+                let groups = match c {
+                    Cmd::Dispatch { groups } => *groups,
+                    _ => [0; 3],
+                };
+                stamps.push((**next as usize, category, runs, copy, groups));
                 **next += 1;
             }
         }
@@ -3153,7 +3157,12 @@ impl Player {
                     count,
                     count_at,
                 } => {
-                    if let (Some(s), Some(a)) = (self.signatures.get(signature), res(*args)) {
+                    if *most == 1
+                        && let Some(g) = mesh_direct().and_then(|m| m.get(&(*args, *at)))
+                        && let Ok(l6) = l.cast::<ID3D12GraphicsCommandList6>()
+                    {
+                        l6.DispatchMesh(g[0], g[1], g[2]);
+                    } else if let (Some(s), Some(a)) = (self.signatures.get(signature), res(*args)) {
                         l.ExecuteIndirect(s, *most, a, *at, res(*count), *count_at);
                     }
                 }
@@ -3291,13 +3300,50 @@ impl Player {
         Ok(unsafe { std::slice::from_raw_parts(s.data as *const u64, s.count as usize) }.to_vec())
     }
 
+    /// `VICTORY_REPLAY_PRESENT=1` (a study aid): a small swap chain for
+    /// composition (no window) on the replay's queue, presented after each loop,
+    /// so that frame-capture tools see a frame per loop.
+    fn present_chain(&self) -> Option<windows::Win32::Graphics::Dxgi::IDXGISwapChain1> {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::Win32::Graphics::Dxgi::*;
+        if std::env::var_os("VICTORY_REPLAY_PRESENT").is_none_or(|v| v != "1") {
+            return None;
+        }
+        // SAFETY: plain object creation.
+        unsafe {
+            let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: 64,
+                Height: 64,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                ..Default::default()
+            };
+            let made = factory.CreateSwapChainForComposition(&self.worker.queue, &desc, None);
+            if let Err(e) = &made {
+                tracing::warn!(error = %e, "VICTORY_REPLAY_PRESENT: no swap chain");
+            }
+            made.ok()
+        }
+    }
+
     /// Runs the frame as the options say.
     pub fn run(&mut self, o: &Options) -> Result<Report> {
         let mut made = self.prepare(o)?;
         let _awake = if o.awake { crate::host::awake::start(&self.device, || true) } else { None };
         let mut stamps = Vec::new();
+        let present = self.present_chain();
         for _ in 0..o.loops.max(1) {
             stamps.push(self.once(o, &mut made)?);
+            if let Some(chain) = &present {
+                // SAFETY: a swap chain of ours on the replay's queue.
+                let _ = unsafe { chain.Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0)) };
+            }
         }
         self.finish(o, made, &stamps)
     }
@@ -3356,11 +3402,45 @@ impl Player {
         Ok(stamps)
     }
 
+    /// `VICTORY_REPLAY_MESH_DUMP=<file>` (a study aid): the arguments the card
+    /// left in the buffers of the one-record indirect mesh dispatches, after
+    /// the loops, as `args at x y z` lines for `VICTORY_REPLAY_MESH_DIRECT`.
+    fn mesh_dump(&mut self) {
+        let Some(path) = std::env::var_os("VICTORY_REPLAY_MESH_DUMP") else {
+            return;
+        };
+        let mesh: HashSet<u32> = self.frame.signatures.iter().filter(|s| s.args.len() == 1 && s.args[0][0] == 10).map(|s| s.id).collect();
+        let mut want: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
+        for c in self.commands.iter().flatten() {
+            if let Cmd::Indirect { signature, most: 1, args, at, .. } = c
+                && mesh.contains(signature)
+            {
+                want.entry(*args).or_default().push(*at);
+            }
+        }
+        let mut out = String::new();
+        for (args, ats) in want {
+            let Ok(Some(bytes)) = self.contents(args) else { continue };
+            for at in ats {
+                let a = at as usize;
+                if let Some(w) = bytes.get(a..a + 12) {
+                    let g: Vec<u32> = w.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap_or([0; 4]))).collect();
+                    out += &format!("{args} {at} {} {} {}
+", g[0], g[1], g[2]);
+                }
+            }
+        }
+        if let Err(e) = std::fs::write(&path, out) {
+            tracing::warn!(error = %e, "VICTORY_REPLAY_MESH_DUMP: not written");
+        }
+    }
+
     /// The report after the last run.
     fn finish(&mut self, o: &Options, (built, mut report): (Sends, Report), stamps: &[Vec<u64>]) -> Result<Report> {
         if o.detailed {
             self.detail(&built, stamps, o, &mut report);
         }
+        self.mesh_dump();
         if self.merging {
             let notes = self.merge_notes(o.loops)?;
             report.notes.extend(notes);
@@ -3464,13 +3544,39 @@ impl Player {
         let mut shaders: HashMap<u32, (Vec<f64>, u32)> = HashMap::new();
         let mut copies: HashMap<(u32, u32), (Vec<f64>, u32, u64)> = HashMap::new();
         let loops = if stamps.len() > 2 { &stamps[1..] } else { stamps };
+        // `VICTORY_REPLAY_COMMANDS=<file>`: every timed command, in order, with
+        // its median time over the loops (a study aid; names the capture's
+        // pipelines by their hashes only).
+        if let Some(path) = std::env::var_os("VICTORY_REPLAY_COMMANDS") {
+            let mut out = String::from("list,order,kind,ms,groups_x,groups_y,groups_z,pipeline
+");
+            for (li, l) in built.steps.iter().flat_map(|(_, l)| l).enumerate() {
+                for (k, &(at, kind, pso, _, g)) in l.stamps.iter().enumerate() {
+                    let mut each: Vec<f64> = loops
+                        .iter()
+                        .map(|st| {
+                            let before = if k == 0 { st[l.first as usize] } else { st[l.stamps[k - 1].0] };
+                            st[at].saturating_sub(before) as f64 * 1e3 / self.frequency
+                        })
+                        .collect();
+                    each.sort_by(f64::total_cmp);
+                    let ms = each.get(each.len() / 2).copied().unwrap_or(0.0);
+                    let name = if pso != NONE && pso & COPY_TO == 0 { self.pipeline_name(pso).replace(',', ";") } else { String::new() };
+                    out += &format!("{li},{k},{kind},{ms:.5},{},{},{},{name}
+", g[0], g[1], g[2]);
+                }
+            }
+            if let Err(e) = std::fs::write(&path, out) {
+                tracing::warn!(error = %e, "VICTORY_REPLAY_COMMANDS: not written");
+            }
+        }
         for stamps in loops {
             let mut of_kind: BTreeMap<&str, (f64, u32)> = BTreeMap::new();
             let mut of_shader: HashMap<u32, (f64, u32)> = HashMap::new();
             let mut of_copy: HashMap<(u32, u32), (f64, u32, u64)> = HashMap::new();
             for l in built.steps.iter().flat_map(|(_, l)| l) {
                 let mut before = stamps[l.first as usize];
-                for &(at, kind, pso, copy) in &l.stamps {
+                for &(at, kind, pso, copy, _) in &l.stamps {
                     let ms = stamps[at].saturating_sub(before) as f64 * 1e3 / self.frequency;
                     before = before.max(stamps[at]);
                     if let Some((src, dst, bytes)) = copy {
@@ -4012,4 +4118,24 @@ mod tests {
         };
         assert!(o.edited() && !o.plain().edited() && o.plain().buffers == Buffers::Card);
     }
+}
+
+/// `VICTORY_REPLAY_MESH_DIRECT=<file>` (a study aid, wrong where the card's
+/// arguments differ from the file's): one-record indirect mesh dispatches whose
+/// (argument buffer, offset) the file names (`VICTORY_REPLAY_MESH_DUMP`) become
+/// direct `DispatchMesh` calls of those sizes.
+fn mesh_direct() -> Option<&'static HashMap<(u32, u64), [u32; 3]>> {
+    static MAP: std::sync::OnceLock<Option<HashMap<(u32, u64), [u32; 3]>>> = std::sync::OnceLock::new();
+    MAP.get_or_init(|| {
+        let text = std::fs::read_to_string(std::env::var_os("VICTORY_REPLAY_MESH_DIRECT")?).ok()?;
+        Some(
+            text.lines()
+                .filter_map(|l| {
+                    let v: Vec<u64> = l.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+                    (v.len() == 5).then(|| ((v[0] as u32, v[1]), [v[2] as u32, v[3] as u32, v[4] as u32]))
+                })
+                .collect(),
+        )
+    })
+    .as_ref()
 }

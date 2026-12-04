@@ -74,6 +74,9 @@ pub const TYPES: u32 = 512;
 /// With `VICTORY_SHADER_IR=1` (`crate::ir::opt`): what both sides of a branch compute alike
 /// is computed before it ([`Module::hoist`]). Not in [`ALL`].
 pub const HOIST: u32 = 1024;
+/// `VICTORY_REMAT=1`: cheap values made again in the blocks that read them
+/// ([`super::remat`]). Not in [`ALL`]: `emit::shader_opt` adds it.
+pub const REMAT: u32 = 2048;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
 /// Every pass.
@@ -298,6 +301,10 @@ impl Module {
             // The casts of the retyped values to floats are casts of floats to floats now.
             self.optimise(passes & !TYPES);
             return;
+        }
+        // `VICTORY_REMAT`: cheap values made again where they are read (`remat.rs`).
+        if passes & REMAT != 0 {
+            self.rematerialize();
         }
         if passes & DEAD != 0 {
             self.drop_dead();

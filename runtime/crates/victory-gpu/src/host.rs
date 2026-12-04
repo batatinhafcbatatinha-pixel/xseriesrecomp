@@ -2913,6 +2913,32 @@ fn wide_merge() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_MERGE").is_some_and(|v| v == "1"))
 }
 
+/// Diagnostics: of the pieces the compare reads in a frame, how many times
+/// each was read (the pieces of a copy compared by several submissions of the
+/// frame): [pieces compared, distinct pieces, pieces of copies compared in
+/// two or more submissions], summed over frames.
+#[cfg(feature = "diagnostics")]
+static COMPARE_CENSUS: std::sync::Mutex<(u64, Option<std::collections::HashMap<(usize, u32), u32>>, [u64; 3])> =
+    std::sync::Mutex::new((u64::MAX, None, [0; 3]));
+
+#[cfg(feature = "diagnostics")]
+fn compare_census(copy: usize, span: &crate::shadow::CardSpan) {
+    let frame = crate::frame::current();
+    let mut c = COMPARE_CENSUS.lock().unwrap_or_else(|e| e.into_inner());
+    if c.0 != frame {
+        if let Some(seen) = c.1.take() {
+            c.2[1] += seen.len() as u64;
+            c.2[2] += seen.values().filter(|&&n| n > 1).count() as u64;
+        }
+        c.0 = frame;
+    }
+    let seen = c.1.get_or_insert_with(Default::default);
+    for p in span.first..span.first + span.pieces {
+        *seen.entry((copy, p)).or_insert(0) += 1;
+    }
+    c.2[0] += u64::from(span.pieces);
+}
+
 /// One declared range of a copy in the card's memory, in a submission.
 struct CardRange {
     shadow: std::sync::Arc<crate::shadow::Shadow>,
@@ -2959,9 +2985,8 @@ struct CardPlan {
     looks: Option<upcheck::Looks>,
     /// With [`send`]: the memory its sends come from.
     sends: Option<send::Memory>,
-    /// With `VICTORY_QUEUES=1`: the slot of the staging ring its sends are
-    /// read from ([`queues`]).
-    staged: Option<usize>,
+    /// The staged segment its sends are read from ([`queues`]).
+    staged: Option<queues::StagedUse>,
     /// Immutable sparse hash indices, held through completion of the plan
     /// and given back to [`CardWork::indices`] then when cached.
     _hash_indices: Vec<(ID3D12Resource, *mut u8, u64)>,
@@ -5761,6 +5786,7 @@ impl Host {
         // The copy queue brings the bytes into the card's memory while the
         // submission before this one runs; the draw queue waits for that.
         let staged_value = own.as_mut().and_then(|own| own.stage(self));
+        let staged_overlap = own.as_ref().is_some_and(send::Own::staged_overlap);
         if !dirty.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
@@ -5917,7 +5943,7 @@ impl Host {
                     let close = std::time::Instant::now();
                     list.Close()?;
                     if let Some(value) = staged_value {
-                        self.wait_for_staged(value);
+                        self.wait_for_staged(value, staged_overlap);
                     }
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     // (The card's clock counts this list as work of ours.)
@@ -5953,7 +5979,7 @@ impl Host {
             lists: used,
             sent_as,
             looks,
-            staged: own.as_ref().and_then(send::Own::staged_slot),
+            staged: own.as_ref().and_then(send::Own::staged_use),
             sends: own.map(send::Own::memory),
             _hash_indices: hash_indices,
         };
@@ -6039,6 +6065,8 @@ impl Host {
                             list.SetComputeRootShaderResourceView(4, r.shadow.buffer.GetGPUVirtualAddress());
                         }
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                        #[cfg(feature = "diagnostics")]
+                        compare_census(std::sync::Arc::as_ptr(&r.shadow) as usize, &span);
                         card_pass(list, &span, size as u32, r.at, mode, crate::work::C::LayerCompare);
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
@@ -8064,8 +8092,8 @@ impl Host {
                     self.queue.Signal(&self.fence, *submitted)
                 },
             };
-            if let Some(slot) = card.as_ref().and_then(|c| c.staged) {
-                self.staged_used(slot, *submitted);
+            if let Some(usage) = card.as_ref().and_then(|c| c.staged) {
+                self.staged_used(usage, *submitted);
             }
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
@@ -8175,8 +8203,8 @@ impl Host {
             let _ = (i, started);
         }
         let _ = &firsts;
-        if let Some(slot) = card.as_ref().and_then(|c| c.staged) {
-            self.staged_used(slot, *submitted);
+        if let Some(usage) = card.as_ref().and_then(|c| c.staged) {
+            self.staged_used(usage, *submitted);
         }
         FINISHED.store(this_submission, Ordering::Release);
         bury(this_submission);
@@ -12648,6 +12676,7 @@ impl Batch {
 /// stores ([`crate::plaincopy::copy_stream`]) and small ones through the
 /// kernel's copy as before. Nothing reads the destination back: a read of
 /// write-combined memory crosses the bus a few bytes at a time.
+#[track_caller]
 pub(crate) fn copy_mapped_fill(dst: *mut u8, src: *const u8, len: usize, wc: bool) {
     // (`VICTORY_LAND_LAZY=3`: a guarded block's other bytes are read at our
     // own view of its pages, [`lazy_land::read_beside`].)
@@ -12670,6 +12699,7 @@ pub(crate) fn copy_mapped_fill(dst: *mut u8, src: *const u8, len: usize, wc: boo
 /// reports an unmapped page instead of faulting. Asking `VirtualQuery` first
 /// cost about 2 ms per copy in the title's big pools (it walks the page
 /// tables to the region's end), which made copies run at 100-200 MB/s.
+#[track_caller]
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
     #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {
@@ -13382,6 +13412,17 @@ impl Meter {
         crate::heap_marks::line(frames);
         #[cfg(feature = "diagnostics")]
         split_line(frames);
+        #[cfg(feature = "diagnostics")]
+        {
+            let mut c = COMPARE_CENSUS.lock().unwrap_or_else(|e| e.into_inner());
+            let [all, distinct, again] = c.2.map(|v| v as f64 / frames);
+            c.2 = [0; 3];
+            if all > 0.0 {
+                tracing::info!(
+                    "compare census per frame: {all:.0} pieces compared, {distinct:.0} distinct, {again:.0} of them compared in two or more submissions"
+                );
+            }
+        }
         {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
             let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;

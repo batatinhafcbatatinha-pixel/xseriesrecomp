@@ -21,6 +21,14 @@
 //!   does not move, which is why the ring is of staging slots and not of the
 //!   views' buffers (every descriptor the title wrote would have to be made
 //!   again for a buffer that changes under it).
+//! - **`VICTORY_SEND_OVERLAP=1`** uses a separate fixed-budget heap (64 MiB
+//!   by default, configurable up to 256 MiB with `VICTORY_SEND_OVERLAP_MB`).
+//!   The byte allocator reuses ranges only after their host fence completes;
+//!   each placed segment has its own resource state so a copy can fill one
+//!   while the draw queue reads another. A pool of three copy lists is reused
+//!   only after each copy fence completes. Exhausted space or lists fall back
+//!   to reading the existing `send::Memory` directly; neither fallback waits
+//!   for a fence on the CPU. This switch is independent of `VICTORY_QUEUES`.
 //! - **The title's compute queues run on a host compute queue.** A list the
 //!   title makes for a compute queue is a COMPUTE list ([`crate::host::HostList`]
 //!   keeps its [`Engine`]); the work the layer records beside the title's
@@ -63,6 +71,12 @@ pub(crate) fn on() -> bool {
     })
 }
 
+/// `VICTORY_SEND_OVERLAP=1`.
+pub(super) fn send_overlap_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_SEND_OVERLAP").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// Slots of the staging ring.
 pub(crate) const SLOTS: usize = 2;
 
@@ -95,6 +109,88 @@ impl Ring {
     /// The submission that has the host fence value `value` reads `slot`.
     pub(crate) fn used(&mut self, slot: usize, value: u64) {
         self.used[slot] = self.used[slot].max(value);
+    }
+}
+
+/// A byte range held until its host-fence value has completed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Allocation {
+    start: u64,
+    len: u64,
+    fence: u64,
+}
+
+/// Nonblocking allocator for the fixed send heap.
+#[derive(Debug)]
+struct ByteRing {
+    capacity: u64,
+    alignment: u64,
+    head: u64,
+    live: Vec<Allocation>,
+}
+
+impl ByteRing {
+    fn new(capacity: u64, alignment: u64) -> Self {
+        Self { capacity, alignment, head: 0, live: Vec::new() }
+    }
+
+    fn aligned(&self, n: u64) -> Option<u64> {
+        n.checked_add(self.alignment - 1).map(|n| n / self.alignment * self.alignment)
+    }
+
+    fn reap(&mut self, completed: u64) {
+        self.live.retain(|a| a.fence > completed);
+        if self.live.is_empty() {
+            self.head = 0;
+        }
+    }
+
+    fn gap(alignment: u64, from: u64, to: u64, len: u64, live: &mut Vec<Allocation>) -> Option<u64> {
+        live.sort_by_key(|a| a.start);
+        let mut at = from;
+        for allocation in live.iter() {
+            let end = allocation.start.checked_add(allocation.len)?;
+            if end <= at || allocation.start >= to {
+                continue;
+            }
+            if allocation.start >= at && allocation.start - at >= len {
+                return Some(at);
+            }
+            at = end.checked_add(alignment - 1)? / alignment * alignment;
+            if at.checked_add(len)? > to {
+                return None;
+            }
+        }
+        (at.checked_add(len)? <= to).then_some(at)
+    }
+
+    /// Reserves immediately or returns without waiting for any fence.
+    fn reserve(&mut self, bytes: u64, completed: u64) -> Option<(u64, u64)> {
+        self.reap(completed);
+        let len = self.aligned(bytes)?;
+        if len == 0 || len > self.capacity {
+            return None;
+        }
+        let from = self.aligned(self.head).filter(|at| *at < self.capacity).unwrap_or(0);
+        let at = Self::gap(self.alignment, from, self.capacity, len, &mut self.live)
+            .or_else(|| Self::gap(self.alignment, 0, from, len, &mut self.live))?;
+        self.live.push(Allocation { start: at, len, fence: u64::MAX });
+        self.head = (at + len) % self.capacity;
+        Some((at, len))
+    }
+
+    fn used(&mut self, start: u64, fence: u64) {
+        if let Some(allocation) = self.live.iter_mut().find(|a| a.start == start) {
+            allocation.fence = fence;
+        }
+    }
+
+    fn cancel(&mut self, start: u64) {
+        self.live.retain(|a| a.start != start);
+    }
+
+    fn is_live(&self, start: u64) -> bool {
+        self.live.iter().any(|a| a.start == start)
     }
 }
 
@@ -219,7 +315,14 @@ const TAIL_LISTS: usize = 10;
 const STAGING_MADE: usize = 11;
 const SUBMISSIONS: usize = 12;
 const DEMOTED: usize = 13;
-static STATS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+const SEND_RING_BYTES: usize = 14;
+const SEND_FALLBACK_SPACE: usize = 15;
+const SEND_FALLBACK_TOO_LARGE: usize = 16;
+const SEND_FALLBACK_LISTS: usize = 17;
+const SEND_FALLBACK_SETUP: usize = 18;
+const SEND_FALLBACK_QUEUE: usize = 19;
+const SEND_GPU_WAITS: usize = 20;
+static STATS: [AtomicU64; 21] = [const { AtomicU64::new(0) }; 21];
 
 /// A title list made for a compute queue recorded a command only a direct
 /// list takes and became a direct list ([`crate::list::needs_direct`]).
@@ -234,31 +337,93 @@ fn count(which: usize, by: u64) {
 
 /// For the frame-rate line.
 pub(crate) fn line(frames: f64) {
-    if !on() {
+    if !on() && !send_overlap_on() {
         return;
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64).collect();
     let per = |i: usize| s[i] / frames;
-    tracing::info!(
-        "host queues per frame (VICTORY_QUEUES): copy queue {:.2} MB in {:.1} lists, {:.1} slot waits for the draw queue's \
-         finishing, {:.2} stands of the CPU for a slot's list, {:.2} staging buffers made; compute queue {:.1} submissions of \
-         {:.1} lists (of {:.1} submissions), {:.1} direct lists behind them; waits between queues: {:.1} in submissions' \
-         chains, {:.1} by the plan, {:.1} of the draw queue for the copy queue, {:.1} for the title's fences; {:.2} title lists          for compute queues turned direct by a command only a direct list takes",
-        s[COPY_BYTES] / frames / (1 << 20) as f64,
-        per(COPY_LISTS),
-        per(COPY_RING_WAITS),
-        per(COPY_CPU_WAITS),
-        per(STAGING_MADE),
-        per(COMPUTE_SUBMISSIONS),
-        per(COMPUTE_LISTS),
-        per(SUBMISSIONS),
-        per(TAIL_LISTS),
-        per(WAITS_CHAIN),
-        per(WAITS_PLAN),
-        per(WAITS_DRAW_ON_COPY),
-        per(WAITS_TITLE),
-        per(DEMOTED),
-    );
+    if on() {
+        tracing::info!(
+            "host queues per frame (VICTORY_QUEUES): copy queue {:.2} MB in {:.1} lists, {:.1} slot waits for the draw queue's \
+             finishing, {:.2} stands of the CPU for a slot's list, {:.2} staging buffers made; compute queue {:.1} submissions of \
+             {:.1} lists (of {:.1} submissions), {:.1} direct lists behind them; waits between queues: {:.1} in submissions' \
+             chains, {:.1} by the plan, {:.1} of the draw queue for the copy queue, {:.1} for the title's fences; {:.2} title lists          for compute queues turned direct by a command only a direct list takes",
+            s[COPY_BYTES] / frames / (1 << 20) as f64,
+            per(COPY_LISTS),
+            per(COPY_RING_WAITS),
+            per(COPY_CPU_WAITS),
+            per(STAGING_MADE),
+            per(COMPUTE_SUBMISSIONS),
+            per(COMPUTE_LISTS),
+            per(SUBMISSIONS),
+            per(TAIL_LISTS),
+            per(WAITS_CHAIN),
+            per(WAITS_PLAN),
+            per(WAITS_DRAW_ON_COPY),
+            per(WAITS_TITLE),
+            per(DEMOTED),
+        );
+    }
+    if send_overlap_on() {
+        tracing::info!(
+            "send overlap per frame (VICTORY_SEND_OVERLAP, {:.0} MiB budget): {:.2} MB via ring, fallbacks (no space {:.2}, too large {:.2}, copy lists busy {:.2}, setup {:.2}, queue unavailable {:.2}), {:.2} GPU waits",
+            send_ring_budget() as f64 / (1 << 20) as f64,
+            per(SEND_RING_BYTES) / (1 << 20) as f64,
+            per(SEND_FALLBACK_SPACE),
+            per(SEND_FALLBACK_TOO_LARGE),
+            per(SEND_FALLBACK_LISTS),
+            per(SEND_FALLBACK_SETUP),
+            per(SEND_FALLBACK_QUEUE),
+            per(SEND_GPU_WAITS),
+        );
+    }
+}
+
+const SEND_RING_ALIGNMENT: u64 = 64 << 10;
+const SEND_RING_DEFAULT: u64 = 64 << 20;
+const SEND_COPY_LISTS: usize = 3;
+
+fn send_ring_budget() -> u64 {
+    static BUDGET: OnceLock<u64> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        match std::env::var("VICTORY_SEND_OVERLAP_MB") {
+            Err(std::env::VarError::NotPresent) => SEND_RING_DEFAULT,
+            Err(e) => {
+                tracing::warn!(error = %e, "VICTORY_SEND_OVERLAP_MB is not valid UTF-8; using 64 MiB");
+                SEND_RING_DEFAULT
+            }
+            Ok(value) => match value.parse::<u64>().ok().filter(|mb| *mb > 0 && *mb <= 256) {
+                Some(mb) => mb << 20,
+                None => {
+                    tracing::warn!(value, "VICTORY_SEND_OVERLAP_MB must be 1..=256; using 64 MiB");
+                    SEND_RING_DEFAULT
+                }
+            },
+        }
+    })
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum StagedUse {
+    Slot(usize),
+    Overlap(u64),
+}
+
+struct SendBuffer {
+    start: u64,
+    _buffer: ID3D12Resource,
+}
+
+struct SendRing {
+    heap: ID3D12Heap,
+    allocations: ByteRing,
+    buffers: Vec<SendBuffer>,
+}
+
+struct SendCopyList {
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    copied: u64,
 }
 
 /// A staging slot: its buffer and the list that fills it.
@@ -280,6 +445,8 @@ struct State {
     copy_value: u64,
     ring: Ring,
     slots: [Slot; SLOTS],
+    send_ring: Option<SendRing>,
+    send_lists: Vec<SendCopyList>,
     titles: TitleFences,
 }
 
@@ -327,6 +494,8 @@ impl Queues {
                         copy_value: 0,
                         ring: Ring::default(),
                         slots: Default::default(),
+                        send_ring: None,
+                        send_lists: Vec::new(),
                         titles: TitleFences::default(),
                     }),
                 })
@@ -376,13 +545,24 @@ impl Queues {
 }
 
 impl Host {
+    fn queue_set(&self) -> Option<&Queues> {
+        self.queues.get_or_init(|| Queues::make(&self.device)).as_ref()
+    }
+
     /// The copy and compute queues, made at the first ask (`None` without
     /// the switch, or if the device refused them).
     pub(crate) fn queues(&self) -> Option<&Queues> {
         if !on() {
             return None;
         }
-        self.queues.get_or_init(|| Queues::make(&self.device)).as_ref()
+        self.queue_set()
+    }
+
+    fn send_queues(&self) -> Option<&Queues> {
+        if !send_overlap_on() {
+            return None;
+        }
+        self.queue_set()
     }
 
     /// Whether lists of `engine` can be made now.
@@ -580,23 +760,209 @@ impl Host {
             s.copied = value;
             count(COPY_BYTES, bytes);
             count(COPY_LISTS, 1);
-            Some(Staged { buffer, slot, value })
+            Some(Staged { buffer, usage: StagedUse::Slot(slot), value })
+        }
+    }
+
+    /// Copies a send into a placed resource in the fixed-size card heap.
+    /// Every allocation has its own resource state, so other ring segments
+    /// can be read on the draw queue while this copy queue writes.
+    pub(super) fn stage_send_overlap(&self, source: &ID3D12Resource, bytes: u64) -> Option<Staged> {
+        let Some(q) = self.send_queues() else {
+            count(SEND_FALLBACK_QUEUE, 1);
+            return None;
+        };
+        let done = unsafe { self.fence.GetCompletedValue() };
+        let copy_done = unsafe { q.copy_fence.GetCompletedValue() };
+        if done == u64::MAX || copy_done == u64::MAX {
+            count(SEND_FALLBACK_SETUP, 1);
+            return None;
+        }
+        let mut state = q.state();
+        if state.send_ring.is_none() {
+            let capacity = send_ring_budget();
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: capacity,
+                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | super::not_resident(),
+            };
+            let made = unsafe {
+                (|| -> windows::core::Result<ID3D12Heap> {
+                    let mut heap = None;
+                    self.device.CreateHeap(&desc, &mut heap)?;
+                    let heap = heap.ok_or_else(windows::core::Error::empty)?;
+                    super::resident(&self.device, &heap)?;
+                    super::mapped(&self.device)?;
+                    crate::mem_census::record_heap(&heap, &desc, crate::mem_census::Owner::Other);
+                    Ok(heap)
+                })()
+            };
+            match made {
+                Ok(heap) => {
+                    state.send_ring = Some(SendRing {
+                        heap,
+                        allocations: ByteRing::new(capacity, SEND_RING_ALIGNMENT),
+                        buffers: Vec::new(),
+                    });
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, capacity, "VICTORY_SEND_OVERLAP: no fixed card-memory ring");
+                    count(SEND_FALLBACK_SETUP, 1);
+                    return None;
+                }
+            }
+        }
+        let Some(ring) = state.send_ring.as_mut() else {
+            count(SEND_FALLBACK_SETUP, 1);
+            return None;
+        };
+        ring.allocations.reap(done);
+        ring.buffers.retain(|buffer| ring.allocations.is_live(buffer.start));
+        let too_large = ring.allocations.aligned(bytes).is_none_or(|len| len > ring.allocations.capacity);
+        let Some((start, len)) = ring.allocations.reserve(bytes, done) else {
+            count(if too_large { SEND_FALLBACK_TOO_LARGE } else { SEND_FALLBACK_SPACE }, 1);
+            return None;
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: len,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let made = unsafe {
+            (|| -> windows::core::Result<ID3D12Resource> {
+                let mut buffer = None;
+                self.device.CreatePlacedResource(&ring.heap, start, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)?;
+                let buffer = buffer.ok_or_else(windows::core::Error::empty)?;
+                crate::mem_census::observe_resource(
+                    &buffer,
+                    Some(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }),
+                    crate::mem_census::Owner::Other,
+                    len,
+                    crate::mem_census::ResourceKind::Placed,
+                );
+                Ok(buffer)
+            })()
+        };
+        let buffer = match made {
+            Ok(buffer) => buffer,
+            Err(e) => {
+                ring.allocations.cancel(start);
+                tracing::warn!(error = %e, bytes, "VICTORY_SEND_OVERLAP: no placed send segment");
+                count(SEND_FALLBACK_SETUP, 1);
+                return None;
+            }
+        };
+        ring.buffers.push(SendBuffer { start, _buffer: buffer.clone() });
+
+        let list_index = if let Some(i) = state.send_lists.iter().position(|list| list.copied <= copy_done) {
+            i
+        } else if state.send_lists.len() < SEND_COPY_LISTS {
+            let made = unsafe {
+                (|| -> windows::core::Result<SendCopyList> {
+                    let allocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
+                    let list: ID3D12GraphicsCommandList =
+                        self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
+                    list.Close()?;
+                    Ok(SendCopyList { allocator, list, copied: 0 })
+                })()
+            };
+            match made {
+                Ok(list) => {
+                    state.send_lists.push(list);
+                    state.send_lists.len() - 1
+                }
+                Err(e) => {
+                    let ring = state.send_ring.as_mut().expect("send ring was just made");
+                    ring.allocations.cancel(start);
+                    ring.buffers.retain(|b| b.start != start);
+                    tracing::warn!(error = %e, "VICTORY_SEND_OVERLAP: no copy list");
+                    count(SEND_FALLBACK_SETUP, 1);
+                    return None;
+                }
+            }
+        } else {
+            let ring = state.send_ring.as_mut().expect("send ring was just made");
+            ring.allocations.cancel(start);
+            ring.buffers.retain(|b| b.start != start);
+            count(SEND_FALLBACK_LISTS, 1);
+            return None;
+        };
+        let (allocator, list) = {
+            let list = &state.send_lists[list_index];
+            (list.allocator.clone(), list.list.clone())
+        };
+        let recorded = unsafe {
+            allocator
+                .Reset()
+                .and_then(|()| list.Reset(&allocator, None))
+                .and_then(|()| {
+                    list.CopyBufferRegion(&buffer, 0, source, 0, bytes);
+                    list.Close()
+                })
+        };
+        if let Err(e) = recorded {
+            let ring = state.send_ring.as_mut().expect("send ring was just made");
+            ring.allocations.cancel(start);
+            ring.buffers.retain(|b| b.start != start);
+            tracing::warn!(error = %e, bytes, "VICTORY_SEND_OVERLAP: copy could not be recorded");
+            count(SEND_FALLBACK_SETUP, 1);
+            return None;
+        }
+        let Some(closed) = list.cast().ok() else {
+            let ring = state.send_ring.as_mut().expect("send ring was just made");
+            ring.allocations.cancel(start);
+            ring.buffers.retain(|b| b.start != start);
+            count(SEND_FALLBACK_SETUP, 1);
+            return None;
+        };
+        unsafe {
+            q.copy.ExecuteCommandLists(&[Some(closed)]);
+            state.copy_value += 1;
+            let value = state.copy_value;
+            if let Err(e) = q.copy.Signal(&q.copy_fence, value) {
+                state.send_lists[list_index].copied = u64::MAX;
+                let ring = state.send_ring.as_mut().expect("send ring was just made");
+                ring.allocations.used(start, u64::MAX);
+                tracing::warn!(error = %e, "VICTORY_SEND_OVERLAP: copy queue could not signal");
+                count(SEND_FALLBACK_SETUP, 1);
+                return None;
+            }
+            state.send_lists[list_index].copied = value;
+            count(SEND_RING_BYTES, bytes);
+            Some(Staged { buffer, usage: StagedUse::Overlap(start), value })
         }
     }
 
     /// The draw queue waits for the copy queue to have filled a slot.
-    pub(super) fn wait_for_staged(&self, value: u64) {
-        if let Some(q) = self.queues() {
+    pub(super) fn wait_for_staged(&self, value: u64, overlap: bool) {
+        if let Some(q) = if overlap { self.send_queues() } else { self.queues() } {
             // SAFETY: our queue and fence.
             let _ = unsafe { self.queue.Wait(&q.copy_fence, value) };
             count(WAITS_DRAW_ON_COPY, 1);
+            if overlap {
+                count(SEND_GPU_WAITS, 1);
+            }
         }
     }
 
-    /// The submission with host fence value `value` reads staging `slot`.
-    pub(super) fn staged_used(&self, slot: usize, value: u64) {
-        if let Some(q) = self.queues() {
-            q.state().ring.used(slot, value);
+    /// The submission with host fence value `value` reads a staged segment.
+    pub(super) fn staged_used(&self, usage: StagedUse, value: u64) {
+        if let Some(q) = if matches!(usage, StagedUse::Overlap(_)) { self.send_queues() } else { self.queues() } {
+            let mut state = q.state();
+            match usage {
+                StagedUse::Slot(slot) => state.ring.used(slot, value),
+                StagedUse::Overlap(start) => {
+                    if let Some(ring) = state.send_ring.as_mut() {
+                        ring.allocations.used(start, value);
+                    }
+                }
+            }
         }
     }
 
@@ -663,7 +1029,7 @@ impl Host {
 /// A slot of the ring filled for a submission.
 pub(super) struct Staged {
     pub(super) buffer: ID3D12Resource,
-    pub(super) slot: usize,
+    pub(super) usage: StagedUse,
     /// The copy queue's fence value that says the slot is filled.
     pub(super) value: u64,
 }
@@ -785,6 +1151,42 @@ pub(crate) fn take_placed() -> Option<(Engine, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn send_ring_wraps_into_reclaimed_space() {
+        let mut ring = ByteRing::new(100, 1);
+        let (first, _) = ring.reserve(60, 0).unwrap();
+        ring.used(first, 4);
+        let (second, _) = ring.reserve(40, 0).unwrap();
+        ring.used(second, 5);
+        assert_eq!((first, second), (0, 60));
+        let (wrapped, _) = ring.reserve(60, 4).unwrap();
+        assert_eq!(wrapped, 0);
+    }
+
+    #[test]
+    fn send_ring_reclaims_segments_by_their_own_fence_values() {
+        let mut ring = ByteRing::new(100, 1);
+        let (a, _) = ring.reserve(30, 0).unwrap();
+        let (b, _) = ring.reserve(30, 0).unwrap();
+        let (c, _) = ring.reserve(30, 0).unwrap();
+        ring.used(a, 8);
+        ring.used(b, 3);
+        ring.used(c, 10);
+        let (reused, _) = ring.reserve(25, 3).unwrap();
+        assert_eq!((a, b, c, reused), (0, 30, 60, 30));
+        assert!(ring.reserve(20, 3).is_none());
+    }
+
+    #[test]
+    fn send_ring_returns_immediately_when_space_or_capacity_is_insufficient() {
+        let mut ring = ByteRing::new(100, 1);
+        let (used, _) = ring.reserve(60, 0).unwrap();
+        ring.used(used, 1);
+        assert!(ring.reserve(50, 0).is_none());
+        assert!(ring.reserve(101, 0).is_none());
+        assert_eq!(ring.live.len(), 1);
+    }
 
     /// Slots are taken in turn while they are free; the draw queue's
     /// submission that read a slot last is waited for only if it is still

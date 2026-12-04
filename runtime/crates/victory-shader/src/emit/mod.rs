@@ -389,7 +389,10 @@ thread_local! {
 /// does).
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()))
+    *PASSES.get_or_init(|| {
+        let passes = parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref());
+        if bitcode::remat::on() { passes | bitcode::opt::REMAT } else { passes }
+    })
 }
 
 /// Per-access work the translation adds, taken out. `VICTORY_SHADER_LEAN=1` (off when unset):
@@ -609,6 +612,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(&wait_bound().to_le_bytes());
     out.extend_from_slice(&loop_budget().to_le_bytes());
     out.extend_from_slice(&shader_opt().to_le_bytes());
+    out.push(u8::from(bitcode::range::on()));
     out
 }
 
@@ -848,7 +852,7 @@ fn ceiling() -> Option<lower::Hints> {
         .get_or_init(|| {
             let list = std::env::var("VICTORY_SHADER_CEILING").ok()?;
             let has = |w: &str| list.split(',').any(|x| x.trim() == w || x.trim() == "all");
-            Some(lower::Hints { all_legacy: has("legacy"), all_minmax: has("minmax"), all_quiet: has("quiet"), ..lower::Hints::default() })
+            Some(lower::Hints { all_legacy: has("legacy"), all_minmax: has("minmax"), all_quiet: has("quiet"), all_memory: has("memory"), half_mesh_counts: list.split(',').any(|x| x.trim() == "meshcount"), free_scalar_loads: list.split(',').any(|x| x.trim() == "sload"), ..lower::Hints::default() })
         })
         .clone()
 }

@@ -119,6 +119,10 @@ pub(crate) struct Row {
     pub(crate) sizes: Vec<usize>,
     /// The last access: address, offset in its block.
     pub(crate) last: (usize, usize),
+    /// Bytes of the accesses, by [`Touch`] (size 0, not decoded: counted as 4).
+    pub(crate) bytes: [u64; 4],
+    /// Bytes of the pieces brought down from the card for this origin's reads.
+    pub(crate) fetched: u64,
 }
 
 /// The census: rows by origin and the totals by [`Touch`].
@@ -145,6 +149,7 @@ impl Tally {
             row.sizes.push(len);
         }
         row.last = (at, at % BLOCK);
+        row.bytes[touch as usize] += len.max(4) as u64;
         self.total[touch as usize] += 1;
     }
 
@@ -163,6 +168,32 @@ impl Tally {
 
     pub(crate) fn origins(&self) -> usize {
         self.rows.len()
+    }
+
+    /// A piece of `bytes` brought down for a read of `origin`.
+    pub(crate) fn fetched(&mut self, origin: Origin, bytes: usize) {
+        self.rows.entry(origin).or_default().fetched += bytes as u64;
+    }
+
+    /// Bytes by kind (the runtime's reads, the title's reads, the title's writes), each by
+    /// [`Touch`]. An instruction seen both reading and writing counts as a read.
+    pub(crate) fn bytes_by_kind(&self) -> [[u64; 4]; 3] {
+        let mut out = [[0; 4]; 3];
+        for (origin, row) in &self.rows {
+            let k = match origin {
+                Origin::Runtime(..) => 0,
+                Origin::Code(_) if row.reads == 0 => 2,
+                Origin::Code(_) => 1,
+            };
+            for t in 0..4 {
+                out[k][t] += row.bytes[t];
+            }
+        }
+        out
+    }
+
+    pub(crate) fn fetched_total(&self) -> u64 {
+        self.rows.values().map(|r| r.fetched).sum()
     }
 }
 
@@ -381,6 +412,11 @@ static TALLY: Mutex<Option<Tally>> = Mutex::new(None);
 /// merge found them (kept for the faults that come after the fetch).
 static WRITTEN: Mutex<Option<HashMap<usize, Vec<(usize, usize)>>>> = Mutex::new(None);
 static ACCESSES: AtomicU64 = AtomicU64::new(0);
+/// Bytes of owned pieces merged down by a merge that could tell, and of them the bytes the
+/// card had written (the written runs); from the first such merge on.
+static MERGED: AtomicU64 = AtomicU64::new(0);
+static CARD_WRITTEN: AtomicU64 = AtomicU64::new(0);
+static START: OnceLock<std::time::Instant> = OnceLock::new();
 
 fn note(origin: Origin, write: bool, at: usize, len: usize) {
     let block = at / BLOCK;
@@ -400,6 +436,9 @@ pub(crate) fn merging(shadow: &crate::shadow::Shadow, lo: usize, title: usize, g
         return;
     };
     let runs = written_runs(title, gpu, &held);
+    START.get_or_init(std::time::Instant::now);
+    MERGED.fetch_add(gpu.len() as u64, Ordering::Relaxed);
+    CARD_WRITTEN.fetch_add(runs.iter().map(|&(a, e)| (e - a) as u64).sum(), Ordering::Relaxed);
     let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
     let map = written.get_or_insert_with(HashMap::new);
     let block = title / BLOCK;
@@ -424,7 +463,9 @@ pub(crate) fn runtime(caller: &'static std::panic::Location<'static>, at: usize,
     let (a, e) = (at.max(block.0), at.saturating_add(len).min(block.1));
     let (a, n) = if a < e { (a, e - a) } else { (piece.0, piece.1 - piece.0) };
     let file = caller.file().rsplit(['/', '\\']).next().unwrap_or(caller.file());
-    note(Origin::Runtime(file, caller.line()), false, a, n);
+    let origin = Origin::Runtime(file, caller.line());
+    note(origin, false, a, n);
+    TALLY.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Tally::default).fetched(origin, piece.1 - piece.0);
 }
 
 /// Freed or remapped memory: what was known of its blocks goes.
@@ -465,6 +506,28 @@ pub(crate) fn log() {
             return;
         };
         let top: Vec<(Origin, Row)> = tally.top(40).into_iter().map(|(o, r)| (o, r.clone())).collect();
+        let kinds = tally.bytes_by_kind();
+        let secs = START.get().map_or(0.0, |t| t.elapsed().as_secs_f64()).max(1e-3);
+        let mb = |b: u64| b as f64 / secs / 1e6;
+        for (k, name) in ["the runtime's reads", "the title's reads", "the title's writes"].iter().enumerate() {
+            tracing::info!(
+                "GPU-resident census, MB per second over {:.0} s, {}: {:.3} on dwords the card wrote, {:.3} on their \
+                 page only, {:.3} on neighbours' bytes, {:.3} not known",
+                secs,
+                name,
+                mb(kinds[k][0]),
+                mb(kinds[k][1]),
+                mb(kinds[k][2]),
+                mb(kinds[k][3]),
+            );
+        }
+        tracing::info!(
+            "GPU-resident census, MB per second: {:.2} of owned pieces merged down ({:.2} the card had written in \
+             them), {:.2} of pieces fetched for the runtime's own reads",
+            mb(MERGED.load(Ordering::Relaxed)),
+            mb(CARD_WRITTEN.load(Ordering::Relaxed)),
+            mb(tally.fetched_total()),
+        );
         (top, tally.total(), tally.origins())
     };
     let (modules, own) = modules();
@@ -487,7 +550,8 @@ pub(crate) fn log() {
         let sizes: Vec<String> = row.sizes.iter().map(|&s| if s == 0 { "?".into() } else { s.to_string() }).collect();
         tracing::info!(
             "GPU-resident census #{}: {} {} accesses ({} reads, {} writes) in {} blocks, sizes {}; card's dwords {}, \
-             their page {}, neighbours {}, not known {}; last at {:#x} (block offset {:#x})",
+             their page {}, neighbours {}, not known {}; last at {:#x} (block offset {:#x}); bytes by the same \
+             classes {}/{}/{}/{}; pieces fetched for it {} bytes",
             rank + 1,
             from,
             row.count,
@@ -501,6 +565,11 @@ pub(crate) fn log() {
             row.touch[3],
             row.last.0,
             row.last.1,
+            row.bytes[0],
+            row.bytes[1],
+            row.bytes[2],
+            row.bytes[3],
+            row.fetched,
         );
     }
 }

@@ -420,6 +420,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "shaderbench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "victory-shader",
+ "windows",
+]
+
+[[package]]
 name = "sharded-slab"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -2294,10 +2294,21 @@ fn merged_groups_store_what_plain_ones_do() {
 fn group_merge_census() {
     let Some(dir) = std::env::var_os("VICTORY_GROUP_MERGE_DIR") else { return };
     let (mut compute, mut merged) = (0, 0);
+    let (mut attempted, mut translated, mut validated) = (0, 0, 0);
+    let mut validator = validator::Validator::load(validator::Validator::default_path().as_deref()).ok();
+    let mut invalid = std::collections::BTreeMap::new();
     let mut why = std::collections::BTreeMap::new();
     for e in std::fs::read_dir(dir).unwrap().flatten() {
         let bytes = std::fs::read(e.path()).unwrap();
+        attempted += 1;
         let Ok(s) = super::translate(&bytes) else { continue };
+        translated += 1;
+        if let Some(v) = &mut validator {
+            match v.validate(&mut s.dxil.clone()) {
+                Ok(()) => validated += 1,
+                Err(error) => *invalid.entry(error.lines().next().unwrap_or("validation error").to_owned()).or_insert(0) += 1,
+            }
+        }
         if s.stage != HwStage::Cs || std::env::var_os("VICTORY_GROUP_MERGE").is_none() {
             continue;
         }
@@ -2309,9 +2320,13 @@ fn group_merge_census() {
             *why.entry(format!("threads {:?} lds {} barrier {}", g.threads, g.lds, g.barrier)).or_insert(0) += 1;
         }
     }
+    eprintln!("containers attempted {attempted}, translated {translated}, validated {validated}");
+    for (error, count) in invalid { eprintln!("validation failures {count}: {error}"); }
     eprintln!("compute {compute}, merged {merged}");
     let l: Vec<u64> = super::lower::LEGACY_CENSUS.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
     eprintln!("legacy products: same {} | constant {} | zero {} | both bounded {} | one bounded {} | neither {}", l[0], l[1], l[2], l[3], l[4], l[5]);
+    eprintln!("range products [plain, check a, check b, abs, unchanged]: {:?}", super::bitcode::range::census());
+    eprintln!("plain proofs [square, nonzero, nonnegative]: {:?}", super::bitcode::range::plain_census());
     for (k, v) in why {
         eprintln!("  not merged: {v} x {k}");
     }

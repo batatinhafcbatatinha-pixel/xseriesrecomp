@@ -443,7 +443,7 @@ The local picture and performance effect requires a leader-run comparison.
 | `VICTORY_REFRESH_AHEAD` | on | `0`: prepare a submission's refreshes with its steps instead of together ahead of them. | `gpu/host.rs` `ahead_of_writes` |
 | `VICTORY_REFRESH_FRONT` | none | `1`: with refreshes prepared ahead, bring them to the front of a submission. | `gpu/host.rs` `refresh_front` |
 | `VICTORY_RELAY_COPY` | off | `1`: fetch card writes over the copy queue instead of the drawing queue. | `gpu/host.rs` `relay_copy` |
-| `VICTORY_SEND_BAR` | off | `1`: put send buffers in card memory written over the bus; filling them costs CPU time. | `gpu/host/send.rs` `on_card` |
+| `VICTORY_SEND_BAR` | off in code; **1** in the defaults profile (development, 2026-12-04) | `1`: put send buffers in card memory written over the bus; filling them costs CPU time, the card no longer copies them. Once a loss (the card waited for the CPU); with the card as the limit it is ~3.5 ms a frame faster. | `gpu/host/send.rs` `on_card` |
 | `VICTORY_SEND_CHANGED` | off | `1`: send only byte runs that differ when a submitted range was already current. | `gpu/host.rs` `landings_title_writes_and_light_refreshes_at_once` |
 | `VICTORY_SEND_OWN` | on | `0`: do not send host buffers written by our own steps with the submission. | `gpu/host/send.rs` `own` |
 | `VICTORY_SHOW_AFTER` | off | `1`: show a texture made by earlier flights only after those flights finish. | `gpu/descriptor/host.rs` `show_after` |
@@ -774,3 +774,18 @@ New log lines (every build): "kernel write-watch askings per frame by outcome" (
 before announced writes per frame", "pages found written by askings that then failed"; the unwatched line now
 gives the compare's time. A diagnostics profile (`VICTORY_PROFILE`) marks rounds in which a write-watch asking has
 waited 0.5 ms or more with phase bit 0x100.
+
+
+## Added 2026-12-04 (development)
+
+| Name | Default | What it does | Read in |
+|---|---|---|---|
+| `VICTORY_SEND_OVERLAP` | off in code; **1** in the defaults profile (development) | The sends to copies in card memory go through one persistent ring (`VICTORY_SEND_OVERLAP_MB`, 1-256, 64 by default) copied by a copy queue, the drawing queue waiting on the copy fence on the card only; no CPU waits; a submission that does not fit falls back to the old path (counted). ~3.8 ms a frame faster in the test scene. | `gpu/host/queues.rs`, `gpu/host/send.rs` |
+| `VICTORY_RANGE` | off | Forward f32 range facts (IEEE classes, intervals, joins) make legacy products cheaper where proved: never costlier than the base lowering (checked over a corpus by the ignored test `corpus_range`). Part of the shader cache key. | `shader/emit/bitcode/range.rs`, `shader/emit/lower.rs` `legacy_mul` |
+| `VICTORY_REMAT` | off | Pixel inputs (`loadInput` of constants and their casts) are made again in each block that reads them, shortening their live ranges. Part of the shader cache key. | `shader/emit/bitcode/remat.rs` |
+| `VICTORY_OWNED_REFRESH_SKIP` | **on** (`0` turns it off); acts only with `VICTORY_GPU_RESIDENT` | A refresh of unwatched memory leaves out the blocks its copy's card side owns (guarded no-access, so not written by the CPU). With `VICTORY_GPU_RESIDENT=1` the bytes copied back fall from ~21 to ~1 MB a frame. | `gpu/shadow.rs` `owned_refresh_skip` |
+| `VICTORY_GPU_RESIDENT_WHO` | off | Measurement: who touches what the card wrote, now in bytes per origin and class, with the pieces fetched for the runtime's own reads. | `gpu/host/gpu_who.rs` |
+| `VICTORY_ECHO_CENSUS` | off | Measurement: of the bytes sent up to copies, those on pages landed this frame or the one before. | `gpu/host/send.rs` `echo_census` |
+
+Measured together on the measuring PC (1900/5501 MHz): defaults of development before 99.0-99.5 ms a frame; with
+`VICTORY_SEND_OVERLAP` and `VICTORY_SEND_BAR` 94.3 and 95.3 ms; picture unchanged, RAM within the spread.

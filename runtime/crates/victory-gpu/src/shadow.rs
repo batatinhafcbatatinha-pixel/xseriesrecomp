@@ -3838,6 +3838,13 @@ fn unwatched_one_pass() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_UNWATCHED_ONEPASS").is_none_or(|v| v != "0"))
 }
 
+/// Whether a refresh of unwatched memory leaves out the blocks the copy's card side owns
+/// (`VICTORY_OWNED_REFRESH_SKIP`, on unless `0`; acts only with `VICTORY_GPU_RESIDENT`).
+fn owned_refresh_skip() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OWNED_REFRESH_SKIP").is_none_or(|v| v != "0"))
+}
+
 /// `VICTORY_UNWATCHED_DIFF=1`: a copy in the card's memory whose title memory
 /// nobody tells us about (no write watch, no guards: the host heap's blocks
 /// the title asks for, above 2^40) is not copied in and sent up whole at each
@@ -7105,7 +7112,15 @@ impl Shadow {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         if unwatched_diff() && self.card.is_some() && !self.cpu().is_null() && !crate::host::upcheck::on() {
-            let copied = self.copy_differing(from, to);
+            // Blocks this copy's card side owns (`VICTORY_GPU_RESIDENT`) are left out: their
+            // title memory is guarded no-access, so the CPU cannot have written it since they
+            // were taken (a write faults and fetches first), and the card side holds the newest
+            // bytes. Reading them here only to find no difference fetched every one of them
+            // (the census's largest runtime reader). `VICTORY_OWNED_REFRESH_SKIP=0`: read them.
+            let copied = match crate::host::gpu_owned::cut(self, &[(from, to)]).filter(|_| owned_refresh_skip()) {
+                Some(parts) => parts.into_iter().map(|(a, b)| self.copy_differing(a, b)).sum(),
+                None => self.copy_differing(from, to),
+            };
             #[cfg(feature = "diagnostics")]
             crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
             return copied;
@@ -7720,7 +7735,11 @@ impl Shadow {
         // the CPU's side where it lies, 32 bytes at a time, the differing
         // records put over the CPU's side (`crate::safecopy::changed_wide`),
         // with no copy of it into a buffer first.
-        let one_pass = unwatched_one_pass() && crate::safecopy::on() && !crate::host::lazy_land::guards_on();
+        // With `VICTORY_GPU_RESIDENT` alone the only guards here are owned blocks, and the
+        // refresh cuts this copy's out before it comes here ([`owned_refresh_skip`]); a page
+        // still guarded (another copy's block) cannot be read and takes the old way below.
+        let guards = if owned_refresh_skip() { crate::host::lazy_land::fault_on() } else { crate::host::lazy_land::guards_on() };
+        let one_pass = unwatched_one_pass() && crate::safecopy::on() && !guards;
         TITLE.with_borrow_mut(|title| {
             title.resize(PIECE, 0);
             let mut at = from;

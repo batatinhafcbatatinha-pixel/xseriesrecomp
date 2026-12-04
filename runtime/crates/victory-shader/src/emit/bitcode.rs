@@ -11,6 +11,8 @@ pub mod census;
 mod memopt;
 pub mod opt;
 pub mod pipe;
+pub mod range;
+pub(crate) mod remat;
 mod retype;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -233,6 +235,10 @@ pub struct Module {
     tags: HashMap<u32, Tag>,
     /// Upper bounds the lowering knows of instructions' results ([`Module::set_max`]).
     maxima: HashMap<u32, u64>,
+    legacy_products: Vec<(V, V, V, V, V, V)>,
+    /// `range`: legacy products in the host-RDNA form (result, a, b, product, the zero test).
+    legacy_rdna: Vec<(V, V, V, V, V)>,
+    range_sources: HashMap<V, range::Fact>,
 }
 
 impl Module {

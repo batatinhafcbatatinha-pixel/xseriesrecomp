@@ -272,9 +272,8 @@ struct Copy {
 pub(super) struct Own {
     memory: Memory,
     copies: Vec<Copy>,
-    /// With `VICTORY_QUEUES=1`: the bytes of the first `used` of `memory`,
-    /// copied into a slot of the staging ring by the copy queue; the list
-    /// reads them from there.
+    /// The bytes of the first `used` of `memory`, copied into card memory by
+    /// the copy queue; the list reads them from there.
     stage: Option<super::queues::Staged>,
     used: u64,
 }
@@ -295,6 +294,66 @@ const RUNS_AT_A_TIME: usize = 4096;
 #[inline(never)]
 fn send_wide() -> bool {
     crate::asked_for!("VICTORY_SEND_WIDE")
+}
+
+/// `VICTORY_ECHO_CENSUS=1` (off when unset; a diagnostic, changes nothing it sends): of
+/// the bytes sent up to copies in the card's memory, those in 4 KiB pages that shaders'
+/// writes were landed into in this frame or the one before ([`crate::watch::landed_lately`]):
+/// bytes that came down from the card and go up again, into the copy that wrote them
+/// (an echo) or into another copy over the same title memory. Every ~10 s, per second.
+fn echo_census(dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static SENT: AtomicU64 = AtomicU64::new(0);
+    static LANDED: AtomicU64 = AtomicU64::new(0);
+    static RANGES: AtomicU64 = AtomicU64::new(0);
+    static LANDED_RANGES: AtomicU64 = AtomicU64::new(0);
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    if !*ON.get_or_init(|| crate::asked_for!("VICTORY_ECHO_CENSUS")) {
+        return;
+    }
+    for (shadow, ranges) in dirty {
+        let base = shadow.span().0 as usize;
+        for &(a, b) in ranges {
+            let (from, to) = (base + a, base + b);
+            SENT.fetch_add((to - from) as u64, Relaxed);
+            RANGES.fetch_add(1, Relaxed);
+            let mut landed = 0u64;
+            let mut page = from / 4096 * 4096;
+            while page < to {
+                let (lo, hi) = (page.max(from), (page + 4096).min(to));
+                if crate::watch::landed_lately(lo, hi - lo, 1) {
+                    landed += (hi - lo) as u64;
+                }
+                page += 4096;
+            }
+            if landed > 0 {
+                LANDED.fetch_add(landed, Relaxed);
+                LANDED_RANGES.fetch_add(1, Relaxed);
+            }
+        }
+    }
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let Some(t) = *last else {
+        *last = Some(now);
+        return;
+    };
+    let secs = now.duration_since(t).as_secs_f64();
+    if secs < 10.0 {
+        return;
+    }
+    *last = Some(now);
+    let (sent, landed) = (SENT.swap(0, Relaxed), LANDED.swap(0, Relaxed));
+    let (ranges, landed_ranges) = (RANGES.swap(0, Relaxed), LANDED_RANGES.swap(0, Relaxed));
+    tracing::info!(
+        "sends to copies in the card's memory, per second (VICTORY_ECHO_CENSUS=1): {:.2} MB in {:.0} ranges, of them \
+         {:.2} MB in {:.0} ranges on pages shaders' writes were landed into this frame or the one before",
+        sent as f64 / secs / 1e6,
+        ranges as f64 / secs,
+        landed as f64 / secs / 1e6,
+        landed_ranges as f64 / secs,
+    );
 }
 
 /// Takes what `dirty` sends up out of the CPU sides.
@@ -331,6 +390,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     if at == 0 {
         return None;
     }
+    echo_census(dirty);
     let memory = memory(host, at)?;
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
     // Of copies with no CPU side (`VICTORY_WINDOW_NO_CPU`, `VICTORY_BUFFER_NO_CPU`):
@@ -427,19 +487,28 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
 }
 
 impl Own {
-    /// Has the copy queue fill a staging slot with the bytes; the value of
-    /// its fence the draw queue has to wait for before the list that
+    /// Has the copy queue fill a staging segment; the value of its fence the
+    /// draw queue has to wait for before the list that
     /// records the sends runs (`None`: they are read from the upload memory).
     pub(super) fn stage(&mut self, host: &Host) -> Option<u64> {
-        let staged = host.stage_upload(&self.memory.buffer, self.used)?;
+        let staged = if super::queues::send_overlap_on() {
+            host.stage_send_overlap(&self.memory.buffer, self.used)
+        } else {
+            host.stage_upload(&self.memory.buffer, self.used)
+        }?;
         let value = staged.value;
         self.stage = Some(staged);
         Some(value)
     }
 
-    /// The staging slot the sends are read from.
-    pub(super) fn staged_slot(&self) -> Option<usize> {
-        self.stage.as_ref().map(|s| s.slot)
+    /// How the send segment is kept alive until its last reader is done.
+    pub(super) fn staged_use(&self) -> Option<super::queues::StagedUse> {
+        self.stage.as_ref().map(|s| s.usage)
+    }
+
+    /// Whether this submission uses the fixed-budget overlap ring.
+    pub(super) fn staged_overlap(&self) -> bool {
+        self.stage.as_ref().is_some_and(|s| matches!(s.usage, super::queues::StagedUse::Overlap(_)))
     }
 
     /// Records the sends into `list`; the copies that `looked` says are in

@@ -329,3 +329,55 @@ fn corpus_ir_dump() {
         }
     }
 }
+
+/// `VICTORY_RANGE` off and on over `VICTORY_CORPUS` (`cargo test -p victory-shader --lib
+/// corpus_range -- --ignored --nocapture`): per container the host instructions, selects and
+/// arithmetic (compares and logic among it) both ways; fails if a program has more of any of
+/// them with the analysis on, and prints the totals.
+#[test]
+#[ignore = "a measurement over VICTORY_CORPUS"]
+fn corpus_range() {
+    let kinds = ["total", "arith", "select"];
+    let mut sums = [[0u64; 3]; 2];
+    let mut worse = Vec::new();
+    let mut changed = 0;
+    for file in corpus() {
+        let bytes = std::fs::read(&file).unwrap();
+        let mut both = Vec::new();
+        for on in [false, true] {
+            super::bitcode::range::TEST_RANGE.set(Some(on));
+            let _ = census::take(&[]);
+            let Ok(shader) = super::translate(&bytes) else { break };
+            let Some(c) = census::take(&shader.dxil) else { break };
+            if let Some(dir) = std::env::var_os("VICTORY_CORPUS_DUMP").map(std::path::PathBuf::from) {
+                std::fs::create_dir_all(&dir).unwrap();
+                let stem = file.file_stem().unwrap().to_string_lossy().into_owned();
+                dump(&shader.dxil, &dir.join(format!("{stem}.range{}.txt", u8::from(on))));
+            }
+            both.push(kinds.map(|k| count(&c, k)));
+        }
+        super::bitcode::range::TEST_RANGE.set(None);
+        if both.len() != 2 {
+            continue;
+        }
+        for n in 0..2 {
+            for k in 0..3 {
+                sums[n][k] += u64::from(both[n][k]);
+            }
+        }
+        if both[0] != both[1] {
+            changed += 1;
+        }
+        if (0..3).any(|k| both[1][k] > both[0][k]) {
+            worse.push(format!("{} {:?} -> {:?}", file.file_name().unwrap().to_string_lossy(), both[0], both[1]));
+        }
+    }
+    for (k, kind) in kinds.iter().enumerate() {
+        println!("{kind:8} {:9} -> {:9}", sums[0][k], sums[1][k]);
+    }
+    println!("changed {changed}, worse {}", worse.len());
+    for w in worse.iter().take(30) {
+        println!("worse: {w}");
+    }
+    assert!(worse.is_empty(), "{} programs worse with VICTORY_RANGE", worse.len());
+}

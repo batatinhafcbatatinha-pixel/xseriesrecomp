@@ -779,7 +779,10 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE
+        if super::bitcode::range::on() {
+            self.m.reduce_legacy_ranges();
+        }
+        let passes = super::shader_opt() & (super::bitcode::opt::MODULE | super::bitcode::opt::REMAT)
             | if super::lean() { super::bitcode::opt::LEAN } else { 0 }
             | if crate::ir::opt::on() { super::bitcode::opt::TYPES | super::bitcode::opt::HOIST } else { 0 }
             | if crate::ir::opt::pipe() { super::bitcode::pipe::PIPE | super::bitcode::pipe::PIPE_PASSES } else { 0 }

@@ -205,6 +205,13 @@ pub struct Hints {
     pub all_legacy: bool,
     pub all_minmax: bool,
     pub all_quiet: bool,
+    /// Measurement only, NOT equal: an access by address reads no page
+    /// directory and notes no missing page (the first copy, from its start).
+    pub all_memory: bool,
+    /// Measurement only, NOT equal: half the mesh output counts.
+    pub half_mesh_counts: bool,
+    /// Measurement only, NOT equal: scalar loads by address cost nothing.
+    pub free_scalar_loads: bool,
 }
 
 thread_local! {
@@ -3959,6 +3966,16 @@ impl<'a> Lower<'a> {
     fn memory_lookup(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
         use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
         let c = self.cur;
+        if HINTS.with(|h| h.borrow().as_ref().is_some_and(|h| h.all_memory)) {
+            let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
+            let one = self.s.m.i32(1);
+            let slot = self.s.m.bin(c, Bin::Add, base, one);
+            let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000, 0));
+            let k64k = self.s.m.i32(0xFFFF);
+            let byte = self.s.m.bin(c, Bin::And, lo, k64k);
+            let _ = (hi, guard, store);
+            return (h, byte);
+        }
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (k16, k8) = (k(self, 16), k(self, 0xFF));
@@ -4342,6 +4359,16 @@ impl<'a> Lower<'a> {
             lo = sum;
         }
         let (iu, align) = (self.s.m.undef(i32t), self.s.m.i32(4));
+        if HINTS.with(|h| h.borrow().as_ref().is_some_and(|h| h.free_scalar_loads)) {
+            // Measurement only: the scalar loads by address give their address.
+            for k in 0..count {
+                let off = self.s.m.i32(4 * u32::from(k));
+                let x = self.s.m.bin(c, Bin::Add, lo, off);
+                self.write(inst, Reg::S(code + k), x, None);
+            }
+            let _ = (hi, res, iu, align, soffset, offset);
+            return Ok(());
+        }
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
             let (h, byte) = if super::gpu_mem() {
@@ -4934,7 +4961,13 @@ impl<'a> Lower<'a> {
                 }
             };
             let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
-            return self.s.m.select(c, z, zero, m);
+            let result = self.s.m.select(c, z, zero, m);
+            if super::bitcode::range::on() {
+                // The same form as without the analysis; the reduction may make it
+                // cheaper once every join is known (`range::reduce_legacy_ranges`).
+                self.s.m.remember_legacy_rdna(result, a, b, m, z);
+            }
+            return result;
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         // `VICTORY_SHADER_IR`: a square is no legacy product (a zero's square is +0 too, an
@@ -4962,7 +4995,13 @@ impl<'a> Lower<'a> {
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let z = self.s.m.bin(c, Bin::Or, az, bz);
-        self.s.m.select(c, z, zero, m)
+        let result = self.s.m.select(c, z, zero, m);
+        if super::bitcode::range::on() {
+            // Only where the base keeps the full guard (its cheaper forms above come first):
+            // proofs wait until every loop backedge has been attached to its phi.
+            self.s.m.remember_legacy(result, a, b, m, az, bz);
+        }
+        result
     }
 
     // ---- lane booleans ----
@@ -6168,9 +6207,12 @@ impl<'a> Lower<'a> {
         }
         let e = self.s.entry;
         let void = self.s.t.void;
+        // Measurement only (`VICTORY_SHADER_CEILING=meshcount`, WRONG pictures):
+        // half the counts, to see what the host's slots for them cost.
+        let half = HINTS.with(|h| h.borrow().as_ref().is_some_and(|h| h.half_mesh_counts));
         let (v, p) = (
-            self.s.m.i32(mesh.max_vertices),
-            self.s.m.i32(mesh.max_primitives),
+            self.s.m.i32(if half { mesh.max_vertices / 2 } else { mesh.max_vertices }),
+            self.s.m.i32(if half { mesh.max_primitives / 2 } else { mesh.max_primitives }),
         );
         self.s
             .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
@@ -8758,6 +8800,9 @@ impl<'a> Lower<'a> {
                     let (high, one) = (self.s.m.i32(top as u32), self.s.m.f32(1.0f32.to_bits()));
                     let at_top = self.s.m.cmp(c, pred::EQ, field, high);
                     let q = self.s.m.select(c, at_top, one, q);
+                    if super::bitcode::range::on() && w <= 16 {
+                        self.s.m.normalized_range(q, false);
+                    }
                     float(self, q)
                 }
                 Numeric::Snorm => {
@@ -8787,6 +8832,9 @@ impl<'a> Lower<'a> {
                     let minus_one = self.s.m.f32((-1.0f32).to_bits());
                     let at_bottom = self.s.m.cmp(c, pred::SLE, s, low);
                     let q = self.s.m.select(c, at_bottom, minus_one, q);
+                    if super::bitcode::range::on() && w <= 17 {
+                        self.s.m.normalized_range(q, true);
+                    }
                     float(self, q)
                 }
                 Numeric::Uscaled => {
