@@ -143,7 +143,8 @@ def build_host(jobs: int):
         need_mingw()
         run([MINGW, "-O2", "-shared", "-static-libgcc", "-o", work / "xsr_host.dll", *[f"-I{i}" for i in inc], *src,
              "-luser32", "-ladvapi32", "-lgdi32"])
-    shutil.copy2(work / "xsr_host.dll", out / "xsr_host.dll")
+    if work.resolve() != out.resolve():   # with the default XSR_TARGET both are <repo>/build/host
+        shutil.copy2(work / "xsr_host.dll", out / "xsr_host.dll")
     deps = deps_dir() / "host"
     try:
         import zipfile
